@@ -55,7 +55,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install test dependencies (scripts disabled: tests run untrusted code)
+      - name: Install test dependencies (scripts disabled; tests run untrusted code)
         run: npm ci --ignore-scripts
         shell: pwsh
 
