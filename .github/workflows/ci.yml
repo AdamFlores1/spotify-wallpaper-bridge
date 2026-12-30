@@ -186,3 +186,36 @@ jobs:
           subject-path: |
             dist/SpotifyBridge-v*.zip
             prebuilt/BridgeHelper.exe
+
+  release:
+    # Version tags publish the already-built, hash-checked package after attestation.
+    # This job runs no project build code and uses the short-lived GitHub Actions token.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, attest]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the verified release package
+        uses: actions/download-artifact@v4
+        with:
+          name: spotify-bridge-package
+          path: release-assets
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath 'release-assets' -Recurse -File | Where-Object {
+            $_.Name -match '^SpotifyBridge-v.*\.zip(\.sha256)?$' -or
+            $_.Name -in @('BridgeHelper.exe', 'BridgeHelper.exe.sha256')
+          })
+          if ($assets.Count -ne 4) {
+            throw "Expected the release ZIP, ZIP checksum, helper EXE and EXE checksum; found $($assets.Count) assets."
+          }
+          $tag = "${{ github.ref_name }}"
+          $ghArgs = @('release', 'create', $tag) + @($assets | ForEach-Object { $_.FullName }) + @('--title', "Spotify Wallpaper Bridge $tag", '--generate-notes')
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release creation failed.' }
+        shell: pwsh

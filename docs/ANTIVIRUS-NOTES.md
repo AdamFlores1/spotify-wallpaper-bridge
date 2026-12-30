@@ -53,30 +53,25 @@ hidden PowerShell watcher with `-ExecutionPolicy Bypass`. The watcher spawned an
 hidden PowerShell process, monitored Spotify, restarted the helper, and forcibly stopped
 windowless Spotify processes after a grace period. That design has been removed.
 
-The current `SPOTIFY-BRIDGE.cmd` first calls `tools/Prepare-PowerShell.cmd`, then starts
-`tools/Start-Bridge.ps1 -WithSpotify` in a visible console, without `-ExecutionPolicy Bypass`.
-The preparation step removes Mark-of-the-Web only from this project's `.ps1` files in
-`tools` and `tests`; it does not change any execution-policy scope. It explicitly refuses
-`AllSigned` and `Restricted`. `tools/Ensure-Spotify.ps1`
-starts Spotify if it is not running, or asks an existing windowed instance to activate
-through Spotify's normal single-instance launch behavior. If Spotify has processes but no
-window, it reports the condition and does not terminate any Spotify process. The Bridge
-runs in the foreground until Ctrl+C or an explicit manual stop. It no longer restarts
-itself in the background or automatically stops when Spotify closes.
+The current `SPOTIFY-BRIDGE.cmd` starts `tools/Start-Bridge.ps1 -WithSpotify` directly
+in a visible console. Spotify is launched through its normal startup behavior and is never
+terminated by the launcher. The Bridge runs in the foreground until Ctrl+C or an explicit
+manual stop. It no longer restarts itself in the background or automatically stops when
+Spotify closes.
 
-All top-level CMD wrappers now run the common policy preparation step before invoking a
-PowerShell script. If the downloaded scripts carry Mark-of-the-Web under `RemoteSigned`,
-that step removes the marker from project-owned scripts only. It never uses an execution-policy
-bypass or changes policy settings. A stricter `AllSigned` or `Restricted` policy remains in
-force and must be addressed through the administrator-approved signing or policy process.
-Do not use an execution-policy bypass or disable antivirus.
+An intermediate revision added `tools/Prepare-PowerShell.cmd` to remove downloaded-file
+markers from project scripts. That extra mechanism has now been removed because the
+project runs without it. Current CMD wrappers invoke their PowerShell scripts directly:
+the project does not call `Unblock-File`, change execution-policy settings, or use
+`-ExecutionPolicy Bypass`. For a downloaded source ZIP, use Windows Explorer's **Unblock**
+option on the ZIP before extracting when Windows presents it; alternatively, use
+`git clone`.
 
 These changes remove several behaviors that can resemble stealthy persistence or process
 interference. The owner has chosen not to contact Bitdefender about the 2026-12-29
 incident; this change is a local code mitigation, not a vendor-confirmed resolution. It does
 **not** certify the project as safe, guarantee that Bitdefender will not detect it, or replace
-a full security review. The C# helper still runs a localhost
-HTTP server and launches its required media tools; its unsigned prebuilt executable and
-ConPTY-based Wallpaper Engine detection may still attract heuristic attention. If a new
-alert appears, leave the detected item quarantined and do not restore it or create an
-exclusion based only on this source review.
+a full security review. The C# helper still runs a localhost HTTP server and launches its
+required media tools; its unsigned prebuilt executable and ConPTY-based Wallpaper Engine
+detection may still attract heuristic attention. If a new alert appears, leave the detected
+item quarantined and do not restore it or create an exclusion based only on this source review.

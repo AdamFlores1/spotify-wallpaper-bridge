@@ -36,4 +36,8 @@ if(-not $SkipVerify){
   & $exe --self-test
   if($LASTEXITCODE -ne 0){throw 'Prebuilt exe failed --self-test.'}
 }
+$exeHash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$sidecar=Join-Path $outDir 'BridgeHelper.exe.sha256'
+[IO.File]::WriteAllText($sidecar,("$exeHash  BridgeHelper.exe" + [Environment]::NewLine),[Text.Encoding]::ASCII)
 Write-Output ('OK: ' + $exe + ' (' + [math]::Round((Get-Item $exe).Length/1MB,1) + ' MB)')
+Write-Output ('SHA-256: ' + $exeHash)

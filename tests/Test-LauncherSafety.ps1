@@ -24,7 +24,6 @@ $stopper = Get-Content -Raw (Join-Path $toolDir 'Stop-Bridge.ps1')
 $builder = Get-Content -Raw (Join-Path $toolDir 'Build-Prebuilt.ps1')
 $installWrapper = Get-Content -Raw (Join-Path $root 'INSTALL-SPOTIFY.cmd')
 $uninstallWrapper = Get-Content -Raw (Join-Path $root 'UNINSTALL-SPOTIFY.cmd')
-$policyBootstrap = Get-Content -Raw (Join-Path $toolDir 'Prepare-PowerShell.cmd')
 
 Check 'one-click entry point invokes the visible foreground starter' (($launcher -match 'Start-Bridge\.ps1') -and ($launcher -match '-WithSpotify'))
 Check 'one-click entry point does not hide a console or use a script host' ((-not ($launcher -match 'wscript|cscript|start\s+/min|WindowStyle')))
@@ -45,10 +44,8 @@ Check 'manual stop verifies the exact project helper before terminating it' (($s
 Check 'prebuilt is used only while newer than all helper sources' (($starter -match '\$usePrebuilt') -and ($starter -match '\$prebuiltStale') -and ($starter -match 'LastWriteTimeUtc -gt \$exeTime'))
 Check 'prebuilt build is self-contained and single-file' (($builder -match '--self-contained true') -and ($builder -match 'PublishSingleFile=true') -and ($builder -match 'IncludeNativeLibrariesForSelfExtract=true'))
 Check 'prebuilt is verified with the helper self-test' ($builder -match '--self-test')
-Check 'common PowerShell bootstrap unblocks only project-owned tools/tests scripts' (($policyBootstrap -match 'Unblock-File') -and ($policyBootstrap -match "'tools','tests'") -and ($policyBootstrap -match '-Filter.*\.ps1'))
-Check 'common PowerShell bootstrap refuses AllSigned and Restricted' (($policyBootstrap -match 'AllSigned') -and ($policyBootstrap -match 'Restricted'))
-Check 'common PowerShell bootstrap does not change policy or use bypass' ((-not ($policyBootstrap -match 'Set-ExecutionPolicy')) -and (-not ($policyBootstrap -match '(?i)-ExecutionPolicy\s+Bypass')))
-Check 'install and uninstall wrappers call the common policy bootstrap before Setup-Desktop' (($installWrapper.IndexOf('Prepare-PowerShell.cmd') -ge 0) -and ($installWrapper.IndexOf('Prepare-PowerShell.cmd') -lt $installWrapper.IndexOf('Setup-Desktop.ps1')) -and ($uninstallWrapper.IndexOf('Prepare-PowerShell.cmd') -ge 0) -and ($uninstallWrapper.IndexOf('Prepare-PowerShell.cmd') -lt $uninstallWrapper.IndexOf('Setup-Desktop.ps1')))
+Check 'temporary PowerShell policy bootstrap has been removed' (-not (Test-Path (Join-Path $toolDir 'Prepare-PowerShell.cmd')))
+Check 'install and uninstall wrappers invoke their scripts directly' ((-not ($installWrapper -match 'Prepare-PowerShell|Unblock-File|Set-ExecutionPolicy')) -and (-not ($uninstallWrapper -match 'Prepare-PowerShell|Unblock-File|Set-ExecutionPolicy')))
 Check 'uninstall wrapper passes Remove to Setup-Desktop' ($uninstallWrapper -match 'Setup-Desktop\.ps1" -Remove')
 
 
@@ -59,12 +56,12 @@ foreach ($file in $cmdFiles) {
     if ((Get-Content -Raw $file.FullName) -match '(?i)-ExecutionPolicy\s+Bypass') { $allCmdClean = $false }
 }
 Check 'all CMD wrappers respect the configured PowerShell execution policy' $allCmdClean
-$wrappersReady = $true
+$policyBootstrapReferences = $false
 foreach ($file in $cmdFiles) {
     $body = Get-Content -Raw $file.FullName
-    if ($body -match '(?i)powershell\.exe[^\r\n]*-File' -and ($body.IndexOf('Prepare-PowerShell.cmd') -lt 0 -or $body.IndexOf('Prepare-PowerShell.cmd') -gt $body.IndexOf('powershell.exe'))) { $wrappersReady = $false }
+    if ($body -match 'Prepare-PowerShell\.cmd|Unblock-File|Set-ExecutionPolicy') { $policyBootstrapReferences = $true }
 }
-Check 'every CMD entry point prepares project scripts before invoking PowerShell -File' $wrappersReady
+Check 'CMD entry points do not unblock scripts or modify execution policy' (-not $policyBootstrapReferences)
 $ci = Get-Content -Raw (Join-Path $root '.github\workflows\ci.yml')
 $verify = Get-Content -Raw (Join-Path $toolDir 'Verify-Corrections.ps1')
 Check 'CI does not request an execution-policy bypass' (-not ($ci -match '(?i)-ExecutionPolicy\s+Bypass'))

@@ -21,17 +21,27 @@ There is also a **Next wallpaper** button.
 
 Video wallpapers work best. Scene and Web wallpapers only get an approximation made from their `preview.gif`.
 
+## Downloads
+
+The versioned GitHub Release ZIP is the ready-to-run package: it includes `prebuilt/BridgeHelper.exe` and its SHA-256 sidecar, so the target PC does not need the .NET SDK. The **Code > Download ZIP** archive is source-only; use it for development and install the .NET 10 SDK when the helper must be built locally. Pushing a `v*` tag makes CI publish the package as a GitHub Release.
+
 ## Requirements
 
 - Windows 10 or 11 (64-bit), developed on Windows 11
 - Wallpaper Engine, running
 - Spotify from [spotify.com](https://www.spotify.com/download/windows/). The Microsoft Store version does not work with Spicetify.
-- Spicetify, [.NET 10 SDK](https://dotnet.microsoft.com/download) and FFmpeg (with ffprobe):
+- Spicetify and FFmpeg (with ffprobe).
+- .NET 10 SDK only for source builds when no prebuilt helper is available.
 
 ```powershell
 winget install Spicetify.Spicetify
-winget install Microsoft.DotNet.SDK.10
 winget install Gyan.FFmpeg
+```
+
+Only for a source-only checkout or development, also install the .NET 10 SDK:
+
+```powershell
+winget install Microsoft.DotNet.SDK.10
 ```
 
 Open a new terminal afterwards, start Spotify and sign in once, then run:
@@ -42,9 +52,9 @@ spicetify backup apply
 
 ## Install
 
-1. Download this repository (**Code > Download ZIP**, or `git clone`) into its own folder. Do not run anything as Administrator. If Windows marks the downloaded ZIP as coming from the internet, right-click the ZIP, open **Properties**, select **Unblock** (if shown), apply it, and then extract it. Before running a project PowerShell script, the `.cmd` launchers call `tools\Prepare-PowerShell.cmd`. Under policies such as `RemoteSigned`, this removes the internet-download marker only from this project's `.ps1` files in `tools` and `tests`, so the launcher and its child scripts can run. It does not change any execution-policy scope and never uses `-ExecutionPolicy Bypass`. An effective `AllSigned` or `Restricted` policy is respected and stops execution with a clear message; use an appropriately signed build or your administrator's approved process in that case.
+1. Download latest GitHub Release or the source ZIP; unblock the downloaded ZIP in Windows Properties before extracting when Windows shows that option.
 2. Start Wallpaper Engine.
-3. Double-click **`START-HERE.cmd`**. The first run builds the helper, so it takes longer. Leave the window open.
+3. Double-click **`START-HERE.cmd`**. A release package starts the bundled self-contained helper. A source-only ZIP builds the helper on first run and requires the .NET 10 SDK. Leave the window open.
 4. Optional: double-click **`OPEN-PREVIEW.cmd`** to check in your browser that your wallpaper is detected and plays.
 5. Double-click **`INSTALL-SPOTIFY.cmd`** and confirm. It adds this one extension, keeps your other extensions, and runs `spicetify apply`.
 6. Open Spotify. The controls are near the bottom right. After the setup checks, stop the `START-HERE` test session with Ctrl+C before using `SPOTIFY-BRIDGE.cmd` for normal daily startup.
@@ -63,7 +73,7 @@ The Bridge no longer runs a hidden background watcher and does not automatically
 | --- | --- |
 | "Helper unavailable" in Spotify | Start the helper with `SPOTIFY-BRIDGE.cmd` or `START-HERE.cmd`. |
 | Wallpaper not detected | Make sure Wallpaper Engine is running, then run `DIAGNOSE.cmd`. |
-| Wrong monitor | From the project folder, run `call tools\Prepare-PowerShell.cmd` first, then `powershell -NoProfile -File tools\Start-Bridge.ps1 -Monitor 1` (monitors count from 0). `SPOTIFY-BRIDGE.cmd` uses monitor 0. |
+| Wrong monitor | Run `powershell -NoProfile -File tools/Start-Bridge.ps1 -Monitor 1` from the project folder. Monitors count from 0. |
 | Spotify updated and the controls vanished | `spicetify update`, then `spicetify backup apply`, then run `INSTALL-SPOTIFY.cmd` again. |
 | Antivirus alert | The helper is unsigned. Read [docs/ANTIVIRUS-NOTES.md](docs/ANTIVIRUS-NOTES.md) before deciding anything. |
 
@@ -107,8 +117,6 @@ Keep helper `.cs` files directly in this folder. The launcher checks its top-lev
 
 
 ```cmd
-call tools\Prepare-PowerShell.cmd
-if errorlevel 1 exit /b 1
 npm ci --ignore-scripts
 npx playwright install chromium
 node tests/test-desktop-extension.cjs
@@ -118,9 +126,19 @@ powershell -NoProfile -File tests\Test-LauncherSafety.ps1
 dotnet run -c Release --project src/BridgeHelper -- --self-test
 ```
 
-`tools/Build-Prebuilt.ps1` builds a standalone `prebuilt\BridgeHelper.exe`, so the daily launcher no longer needs the .NET SDK.
+`tools/Build-Prebuilt.ps1` builds a standalone `prebuilt/BridgeHelper.exe` and its SHA-256 sidecar. When present, `tools/Make-Package.ps1` verifies and includes both in the release ZIP.
 
-After changing any file, run `tools/New-Manifest.ps1`, then `tools/Make-Package.ps1` to create the release ZIP.
+After changing tracked files, run `tools/New-Manifest.ps1`, then `tools/Make-Package.ps1`. Build the prebuilt first for a ready-to-run ZIP.
+
+## Commit email privacy
+
+Before creating local commits, set Git to use your GitHub-provided noreply address:
+
+```powershell
+git config user.email "245752839+AdamFlores1@users.noreply.github.com"
+```
+
+This protects future commits in this clone. Existing public commit metadata requires a separate history rewrite to change.
 
 ## License
 

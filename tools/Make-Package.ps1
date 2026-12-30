@@ -39,6 +39,24 @@ try {
     Copy-Item -LiteralPath $src -Destination $dst -Force
     $count++
   }
+  # The source manifest deliberately excludes generated binaries. When CI or a developer has
+  # built the self-contained helper, include it as an additional verified release payload.
+  $prebuiltExe=Join-Path $root 'prebuilt\BridgeHelper.exe'
+  $prebuiltSidecar=$prebuiltExe+'.sha256'
+  $prebuiltCount=0
+  if(Test-Path -LiteralPath $prebuiltExe){
+    if(-not(Test-Path -LiteralPath $prebuiltSidecar)){throw 'Prebuilt helper exists but its SHA-256 sidecar is missing; run tools\Build-Prebuilt.ps1 again.'}
+    $sidecarText=(Get-Content -LiteralPath $prebuiltSidecar -Raw).Trim()
+    if($sidecarText -notmatch '^([a-fA-F0-9]{64})\s+BridgeHelper\.exe$'){throw 'Prebuilt SHA-256 sidecar has an invalid format.'}
+    $expectedExeHash=$Matches[1].ToLowerInvariant()
+    $actualExeHash=(Get-FileHash -LiteralPath $prebuiltExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if($actualExeHash -ne $expectedExeHash){throw 'Prebuilt helper hash does not match its SHA-256 sidecar.'}
+    $prebuiltStage=Join-Path $staging 'prebuilt'
+    New-Item -ItemType Directory -Force -Path $prebuiltStage | Out-Null
+    Copy-Item -LiteralPath $prebuiltExe -Destination (Join-Path $prebuiltStage 'BridgeHelper.exe') -Force
+    Copy-Item -LiteralPath $prebuiltSidecar -Destination (Join-Path $prebuiltStage 'BridgeHelper.exe.sha256') -Force
+    $prebuiltCount=2
+  }
   Copy-Item -LiteralPath $manifest -Destination (Join-Path $staging 'MANIFEST.sha256') -Force
   if(Test-Path -LiteralPath $zip){Remove-Item -LiteralPath $zip -Force}
   New-Item -ItemType Directory -Force -Path $dist | Out-Null
@@ -47,8 +65,8 @@ try {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zipFile=[System.IO.Compression.ZipFile]::OpenRead($zip)
   try{$entries=$zipFile.Entries.Count}finally{$zipFile.Dispose()}
-  $expectedEntries=$count+1
-  if($entries -lt $expectedEntries){throw ('Zip has '+$entries+' entries; expected '+$expectedEntries+'.')}
+  $expectedEntries=$count+1+$prebuiltCount
+  if($entries -lt $expectedEntries){throw ('Zip has '+$entries+' entries; expected at least '+$expectedEntries+'.')}
   Write-Output ('OK: '+$zip+' ('+[math]::Round((Get-Item -LiteralPath $zip).Length/1MB,1)+' MB, '+$entries+' entries, v'+$version+')')
 } finally {
   if(Test-Path -LiteralPath $staging){Remove-Item -LiteralPath $staging -Recurse -Force}
