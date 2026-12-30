@@ -1,0 +1,127 @@
+# Spotify Wallpaper Bridge
+
+Makes Spotify Desktop on Windows follow your [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) wallpaper.
+
+A small local helper finds the active wallpaper, prepares a copy that Spotify can play, and a [Spicetify](https://spicetify.app/) extension shows it behind the Spotify interface. The launcher runs visibly in the foreground and leaves Spotify process management to Spotify and the user.
+
+> **Early prototype (v0.2.8).** It works, but expect rough edges, especially after Spotify updates.
+> Unofficial project, not affiliated with or endorsed by Spotify or Wallpaper Engine.
+
+## Modes
+
+| Mode | What you see |
+| --- | --- |
+| Live | The wallpaper video behind Spotify |
+| Color | A tint taken from the wallpaper |
+| Still | A still frame of the wallpaper |
+| Art | The current album cover, or the track's Canvas animation when it has one |
+| Off | Normal Spotify |
+
+There is also a **Next wallpaper** button.
+
+Video wallpapers work best. Scene and Web wallpapers only get an approximation made from their `preview.gif`.
+
+## Requirements
+
+- Windows 10 or 11 (64-bit), developed on Windows 11
+- Wallpaper Engine, running
+- Spotify from [spotify.com](https://www.spotify.com/download/windows/). The Microsoft Store version does not work with Spicetify.
+- Spicetify, [.NET 10 SDK](https://dotnet.microsoft.com/download) and FFmpeg (with ffprobe):
+
+```powershell
+winget install Spicetify.Spicetify
+winget install Microsoft.DotNet.SDK.10
+winget install Gyan.FFmpeg
+```
+
+Open a new terminal afterwards, start Spotify and sign in once, then run:
+
+```powershell
+spicetify backup apply
+```
+
+## Install
+
+1. Download this repository (**Code > Download ZIP**, or `git clone`) into its own folder. Do not run anything as Administrator. If Windows marks the downloaded ZIP as coming from the internet, right-click the ZIP, open **Properties**, select **Unblock** (if shown), apply it, and then extract it. Before running a project PowerShell script, the `.cmd` launchers call `tools\Prepare-PowerShell.cmd`. Under policies such as `RemoteSigned`, this removes the internet-download marker only from this project's `.ps1` files in `tools` and `tests`, so the launcher and its child scripts can run. It does not change any execution-policy scope and never uses `-ExecutionPolicy Bypass`. An effective `AllSigned` or `Restricted` policy is respected and stops execution with a clear message; use an appropriately signed build or your administrator's approved process in that case.
+2. Start Wallpaper Engine.
+3. Double-click **`START-HERE.cmd`**. The first run builds the helper, so it takes longer. Leave the window open.
+4. Optional: double-click **`OPEN-PREVIEW.cmd`** to check in your browser that your wallpaper is detected and plays.
+5. Double-click **`INSTALL-SPOTIFY.cmd`** and confirm. It adds this one extension, keeps your other extensions, and runs `spicetify apply`.
+6. Open Spotify. The controls are near the bottom right. After the setup checks, stop the `START-HERE` test session with Ctrl+C before using `SPOTIFY-BRIDGE.cmd` for normal daily startup.
+
+## Daily use
+
+Use **`SPOTIFY-BRIDGE.cmd`** for one-click startup. It starts Spotify (or asks an already-running Spotify client to show its window), then starts the Bridge in the same visible console. Keep that console open while using the Bridge.
+
+The Bridge no longer runs a hidden background watcher and does not automatically close when Spotify exits. Press **Ctrl+C** in the Bridge console to stop it, or run `STOP-BRIDGE.cmd` from another window. The manual stop verifies the listener process belongs to this project before terminating it; if it cannot verify ownership, it refuses and asks you to use Ctrl+C. If Spotify is running without a visible window, the launcher leaves it untouched and explains the manual recovery step; it never terminates Spotify processes.
+
+`START-HERE.cmd` starts only the Bridge. Keep the folder where it is: the launchers run from it.
+
+## Troubleshooting
+
+| Problem | Try |
+| --- | --- |
+| "Helper unavailable" in Spotify | Start the helper with `SPOTIFY-BRIDGE.cmd` or `START-HERE.cmd`. |
+| Wallpaper not detected | Make sure Wallpaper Engine is running, then run `DIAGNOSE.cmd`. |
+| Wrong monitor | From the project folder, run `call tools\Prepare-PowerShell.cmd` first, then `powershell -NoProfile -File tools\Start-Bridge.ps1 -Monitor 1` (monitors count from 0). `SPOTIFY-BRIDGE.cmd` uses monitor 0. |
+| Spotify updated and the controls vanished | `spicetify update`, then `spicetify backup apply`, then run `INSTALL-SPOTIFY.cmd` again. |
+| Antivirus alert | The helper is unsigned. Read [docs/ANTIVIRUS-NOTES.md](docs/ANTIVIRUS-NOTES.md) before deciding anything. |
+
+For a bug report, run `EXPORT-REPORT.cmd` and attach `bridge-diagnostics.txt` after reading it. **Never share `session.key` or any preview/media URL.**
+
+## Privacy and security
+
+- The helper listens only on `127.0.0.1:47691`, checks the `Host` and `Origin` headers, and requires a random key created on your PC.
+- The key is stored in `%LOCALAPPDATA%\SpotifyWallpaperBridge` and copied into the installed extension.
+- No Spotify login, password or account token is requested. Your wallpapers are not uploaded anywhere.
+- **Art mode uses the internet:** album covers come from Spotify's image servers. For Canvas, the extension looks up the track's Canvas through the Spotify client, and the helper downloads that clip from `canvaz.scdn.co` and converts it. The converted clip is kept in memory and temporary files are deleted. Turn it off with the Canvas button.
+
+## Terms of service
+
+Spicetify modifies the Spotify desktop client, and Canvas support relies on undocumented Spotify internals. This may go against Spotify's terms. Use it at your own risk; it can also break at any time.
+
+## Uninstall
+
+1. Run `UNINSTALL-SPOTIFY.cmd` (removes only this extension).
+2. Run `STOP-BRIDGE.cmd`.
+3. Delete `%LOCALAPPDATA%\SpotifyWallpaperBridge` (key, log and cached videos), then this folder.
+
+## Development
+
+The helper lives in `src/BridgeHelper`:
+
+| File | Responsibility |
+| --- | --- |
+| `Program.cs` | Startup, version, port and process lifetime |
+| `BridgeServer.cs` | Loopback HTTP endpoints, access checks and preview page |
+| `Engine.cs` | Shared state, construction, logging and retry |
+| `Engine.Detection.cs` | Wallpaper detection, classification and Next wallpaper |
+| `Engine.Media.cs` | FFmpeg renditions, verification and media cache |
+| `Engine.Canvas.cs` | Canvas validation, download and conversion for Art mode |
+| `Engine.Tools.cs` | Finding and running FFmpeg and Wallpaper Engine tools |
+| `Engine.SelfTest.cs` | `--diagnose` and `--self-test` |
+| `DetectionGrace.cs` | Probe-failure grace period and lockout state |
+| `WindowsPseudoConsole.cs` | Windows ConPTY support for Wallpaper Engine's CLI |
+
+Keep helper `.cs` files directly in this folder. The launcher checks its top-level source files when deciding whether the cached build or prebuilt executable is stale.
+
+
+```cmd
+call tools\Prepare-PowerShell.cmd
+if errorlevel 1 exit /b 1
+npm ci --ignore-scripts
+npx playwright install chromium
+node tests/test-desktop-extension.cjs
+node tests/test-installer-parser.cjs
+node tests/test-paint-order.cjs
+powershell -NoProfile -File tests\Test-LauncherSafety.ps1
+dotnet run -c Release --project src/BridgeHelper -- --self-test
+```
+
+`tools/Build-Prebuilt.ps1` builds a standalone `prebuilt\BridgeHelper.exe`, so the daily launcher no longer needs the .NET SDK.
+
+After changing any file, run `tools/New-Manifest.ps1`, then `tools/Make-Package.ps1` to create the release ZIP.
+
+## License
+
+[MIT](LICENSE)

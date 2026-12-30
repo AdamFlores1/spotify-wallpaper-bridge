@@ -1,0 +1,14 @@
+{
+  "name": "spotify-bridge-tests",
+  "private": true,
+  "version": "0.2.8",
+  "description": "Dev-only test dependencies for the Spotify Wallpaper Bridge. Never shipped: the package zip is cut from MANIFEST.sha256, which excludes node_modules and the Playwright browser cache.",
+  "scripts": {
+    "test:extension": "node tests/test-desktop-extension.cjs",
+    "test:parser": "node tests/test-installer-parser.cjs",
+    "test:paint": "node tests/test-paint-order.cjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  }
+}

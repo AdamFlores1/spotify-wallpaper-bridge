@@ -1,0 +1,188 @@
+# CI for the Spotify Wallpaper Bridge. Builds the helper and cuts the shipping package
+# exactly the way the release process does (manifest-verified), runs the two Node test
+# suites plus the real-Chromium paint-order regression, and the launcher-safety and
+# export-filter regression checks. Every artifact is published together with its SHA-256
+# hash (corruption detection) and a build-provenance attestation (tamper evidence: the
+# attestation is signed by GitHub's own OIDC issuer, so a swapped artifact cannot carry a
+# valid one — a hash sitting in the same artifact can).
+#
+# Deliberately NOT in CI: tests/Test-PreviewTicket.ps1 — it requires a running helper
+# (it reads the live session.key) and cannot run on an ephemeral runner.
+#
+# Every push gets the full test signal (the test job runs on any branch); the heavy
+# build/package/attest steps run only on main and version tags, so PRs and feature
+# branches don't pay for the 48 MB single-file exe build (packet review, 2026-11-15).
+#
+# The jobs are split on PURPOSE (packet review round 2; three-job shape per round-3
+# review): the write permissions (id-token/attestations) live only in the attest job,
+# which runs no third-party build code — it downloads the build job's artifact,
+# re-checks both hashes against the sidecars, and runs only attest-build-provenance.
+# The test job runs npm ci with --ignore-scripts — a compromised dependency in the
+# test path must never be able to mint OIDC tokens or forge attestations.
+# Stated limit (round-3 review): code running in the build job could still alter the
+# artifact before the legitimate attestation, so the split stops forged attestations
+# for digests the build never produced — hardening, not a fix.
+#
+# Rapid pushes to the same ref cancel the superseded run instead of queueing duplicates
+# (round-3 review: push + PR runs doubled up).
+name: CI
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22 (with npm cache)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install test dependencies (scripts disabled: tests run untrusted code)
+        run: npm ci --ignore-scripts
+        shell: pwsh
+
+      - name: Install the Playwright Chromium build
+        run: npx playwright install chromium
+        shell: pwsh
+
+      - name: Run the desktop-extension suite (fake DOM)
+        run: node tests/test-desktop-extension.cjs
+        shell: pwsh
+
+      - name: Run the installer-parser suite
+        run: node tests/test-installer-parser.cjs
+        shell: pwsh
+
+      - name: Run the real-Chromium paint-order regression
+        run: node tests/test-paint-order.cjs
+        shell: pwsh
+
+      - name: Run the launcher-safety regression
+        run: powershell -NoProfile -File tests/Test-LauncherSafety.ps1
+        shell: pwsh
+
+      - name: Run the export-diagnostics filter regression
+        run: powershell -NoProfile -File tests/Test-ExportDiagnostics.ps1
+        shell: pwsh
+
+  build:
+    # Push-only (main and version tags): PRs never reach this job. It holds NO write
+    # permissions beyond reading the checkout — it builds, verifies and uploads, and
+    # nothing here can mint OIDC tokens or forge attestations (round-3 review).
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.x
+
+      - name: Install FFmpeg at a pinned version (the helper's self-test transcodes a sample)
+        run: choco install ffmpeg-full -y --no-progress --version 9.0.2
+        shell: pwsh
+
+      - name: Build the prebuilt helper exe
+        run: powershell -NoProfile -File tools/Build-Prebuilt.ps1
+        shell: pwsh
+
+      - name: Verify the exe with the helper's own self-test (explicit, visible step)
+        run: ./prebuilt/BridgeHelper.exe --self-test
+        shell: pwsh
+
+      - name: Hash the prebuilt exe
+        run: |
+          $exe = Get-Item prebuilt/BridgeHelper.exe
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$($exe.FullName).sha256" -Value "$hash  BridgeHelper.exe" -Encoding ascii
+          Get-Content "$($exe.FullName).sha256"
+        shell: pwsh
+
+      - name: Cut the package from the verified manifest
+        run: powershell -NoProfile -File tools/Make-Package.ps1
+        shell: pwsh
+
+      - name: Hash the package zip
+        run: |
+          $zip = Get-Item dist/SpotifyBridge-v*.zip
+          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$($zip.FullName).sha256" -Value "$hash  $([IO.Path]::GetFileName($zip.FullName))" -Encoding ascii
+          Get-Content "$($zip.FullName).sha256"
+        shell: pwsh
+
+      - name: Upload the package and its SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotify-bridge-package
+          path: |
+            dist/SpotifyBridge-v*.zip
+            dist/SpotifyBridge-v*.zip.sha256
+            prebuilt/BridgeHelper.exe
+            prebuilt/BridgeHelper.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    # The only job that holds id-token/attestations. It runs no build code: it downloads
+    # the build job's artifact, re-checks both hashes against the sidecars the build
+    # wrote, and attests exactly the files it verified (round-3 review). A mutated
+    # artifact fails here on the hash re-check instead of getting a valid attestation
+    # for a digest the build never produced.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write      # required by the provenance attestation step
+      attestations: write  # required by the provenance attestation step
+    steps:
+      - name: Download the built package
+        uses: actions/download-artifact@v4
+        with:
+          name: spotify-bridge-package
+
+      - name: Re-check both hashes against the build's sidecars
+        run: |
+          foreach($pattern in @('dist/SpotifyBridge-v*.zip','prebuilt/BridgeHelper.exe')){
+            foreach($file in @(Get-Item $pattern)){
+              $expected = ((Get-Content "$($file.FullName).sha256") -split '\s+')[0].ToLowerInvariant()
+              $actual = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              if($expected -ne $actual){
+                Write-Error "hash mismatch for $($file.FullName): sidecar $expected != actual $actual"
+                exit 1
+              }
+              Write-Host "verified $($file.FullName): $actual"
+            }
+          }
+        shell: pwsh
+
+      - name: Attest build provenance for the verified zip and exe
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/SpotifyBridge-v*.zip
+            prebuilt/BridgeHelper.exe

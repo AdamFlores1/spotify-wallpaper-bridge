@@ -1,0 +1,1049 @@
+/* Spotify Wallpaper Bridge — desktop prototype 0.2.7, extension revision of 2026-11-15. Visual customization only. Probe-derived full-clear layering: Spotify surfaces become transparent while Live/Still/Color/Art is active, menus and dialogs stay solid, and brightness/blur/darkness sliders protect readability. Art (album-art) shows the playing cover from the client's own player, independent of the helper, and when the track carries a Canvas (Spotify's own short looping video) the animated canvas becomes the backdrop - relayed through the helper as a WebM because this client build cannot decode the canvas H.264 itself - with the static cover as fallback. The canvas presents Fit by default (the whole portrait video sharp and centered over a blurred copy of itself; Fill keeps the full-window crop), and the crisp cover shrinks into a corner only while the canvas is actually playing, returning to center otherwise. The chosen mode and the collapse state of the single-row panel persist locally across client restarts (pure visual preferences, never track data); the panel can collapse to a single chevron; Art's Canvas can be switched off from the panel (on by default, stored alongside the Fit/Fill preference); the mount re-verifies the paint order against the client's own #main on every pass, and activation is fail-closed on that verified root (a client whose app root never appears stays resident but inert - hidden layers, slow checks, a status line saying what it is waiting for - rather than ever painting over its UI); and if the injected layers fail their mount or paint-order verification the extension fails inert into safe mode, removing everything it injected - media sources included - and reporting the reason. */
+(() => {
+  'use strict';
+  if (window.__spotifyWallpaperBridge) return;
+  const KEY = __SWB_TOKEN_JSON__;
+  const ROOT = 'http://127.0.0.1:47691';
+  const id = 'swb-proto';
+  const css = `
+    #swb-proto-video,#swb-proto-still{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover;z-index:0;pointer-events:none;filter:brightness(.65)}
+    #swb-proto-still{background-position:center;background-size:cover;background-repeat:no-repeat}
+    #swb-proto-tint{position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.32;background-color:var(--swb-color,#202020)}
+    /* Album Art Backdrop (approved fifth mode): the currently playing cover fills the window.
+       Layering is by DOM order at z-index 0 (see the #main note below): album (blurred edge
+       fill) < scrim < focal (crisp center copy, later in DOM so it paints above the scrim) <
+       Spotify content (#main, later in body's child order).
+       The focal must NOT share the album's blur rule: blur(22px) on the focal made the
+       "crisp" copy identical to the blurred fill, so Immersive showed no sharp art at all
+       (owner report "cropped weirdly", reproduced live 2026-11-12). The album keeps the
+       base blur/scale/transition; the focal stays unfiltered — applyAlbumStyle drives the
+       album's filter inline per the sliders. */
+    #swb-proto-album,#swb-proto-focal{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;display:none;
+       background-position:center;background-size:cover;background-repeat:no-repeat}
+    #swb-proto-album{filter:blur(22px);transform:scale(1.09);transition:filter .45s ease}
+    #swb-proto-focal{filter:none}
+    #swb-proto-focal{left:50%;top:50%;bottom:auto;right:auto;width:62vmin;height:62vmin;z-index:0;
+       transform:translate(-50%,-53%);border-radius:8px;box-shadow:0 10px 44px rgba(0,0,0,.55)}
+    /* Playing-cover corner (owner request 2026-11-15): while the canvas is actually
+       playing, the crisp cover shrinks into the top-right corner (below the top bar,
+       clear of the control row at the bottom right) and returns to center otherwise.
+       Expressed via left/top/width/height/transform — all interpolable — so the 400 ms
+       move animates instead of jumping. The pixel numbers are the tweakable constants:
+       140px cover, 24px right gap, 84px top offset. Any corner overlaps some Spotify
+       panel when it is open; this one only covers the (toggleable) right sidebar. */
+    #swb-proto-focal{transition:left .4s ease,top .4s ease,width .4s ease,height .4s ease,transform .4s ease}
+    #swb-proto-focal.swb-proto-corner{left:calc(100vw - 164px);top:84px;width:140px;height:140px;transform:none}
+    #swb-proto-album.swb-proto-motion{animation:swb-proto-drift 64s ease-in-out infinite alternate}
+    @keyframes swb-proto-drift{from{transform:scale(1.08) translate3d(-1%,-.7%,0)}to{transform:scale(1.13) translate3d(1%,.7%,0)}}
+    @media (prefers-reduced-motion:reduce){#swb-proto-album.swb-proto-motion{animation:none}}
+    /* Canvas Backdrop: when the playing track carries a Canvas (the client's own short
+       looping video), it renders ABOVE the static album wash and BELOW the darkness
+       scrim, so the readability controls keep working unchanged. No blur of its own:
+       blur exists for the static cover wash (the album layer) and for the canvas'
+       own ambient copy below; the scrim above the canvas stays in charge of darkness.
+       Paint order is DOM order at z-index 0: still < tint < album < canvasbg < canvas
+       < scrim < focal < main. The base brightness matches video/still and is driven by
+       the dim slider (applyDim). Presentation (owner request 2026-11-15): Fit is the
+       default — the portrait video letterboxes sharp and centered (object-fit:contain
+       leaves the side bars transparent) over a blurred full-window copy of the same
+       rendition, so the bars show moving color instead of black; Fill is the previous
+       full-window crop for those who prefer motion over sharpness. */
+    #swb-proto-canvas{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover;z-index:0;pointer-events:none;display:none;filter:brightness(.65)}
+    #swb-proto-canvas.swb-proto-fit{object-fit:contain}
+    /* The ambient copy is the Fit presentation's side fill: the same relayed WebM, a
+       second decode, blurred hard (the sharp copy itself must stay untouched) and
+       dimmed with the wallpaper. scale(1.09) hides the blur's darkened edges, like the
+       album. Fill covers the whole window, so the mirror idles there (paused, source
+       kept warm for quick re-entry). */
+    #swb-proto-canvasbg{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover;z-index:0;pointer-events:none;display:none;
+       filter:blur(28px) brightness(.65);transform:scale(1.09);transition:filter .45s ease}
+    #swb-proto-scrim{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;display:none}
+    /* Spotify's inner page, header, library and right-rail surfaces are opaque by default.
+       The original prototype only cleared their outer wrappers; the running wallpaper
+       stayed hidden behind the scroll child and playlist header gradients. Restrict
+       every override to an active Bridge mode so Off restores Spotify unchanged. */
+    body.swb-proto-active,body.swb-proto-color{background:transparent!important}
+    body:is(.swb-proto-active,.swb-proto-color) :is(
+      .Root,.Root__top-container,.Root__main-view,
+      .main-view-container,.main-view-container__scroll-node,
+      .main-view-container__scroll-node-child,.main-view-container__scroll-node-inner,
+      .main-entityHeader-background,.main-entityHeader-backgroundColor,
+      .main-entityHeader-overlay,.main-actionBarBackground-background,
+      .main-actionBar-ActionBar,.main-home-homeHeader,
+      .main-topBar-container,.main-topBar-background,
+      .main-yourLibraryX-libraryContainer,.main-yourLibraryX-entryPoints,
+      .Root__nav-bar,.Root__right-sidebar,.Root__now-playing-bar,
+      .main-nowPlayingView-nowPlayingView,.main-nowPlayingView-nowPlayingWidgets,
+      .Root__globalNav,.main-globalNav-globalNav,
+      [data-testid="left-sidebar-container"],
+      [data-testid="right-sidebar"],[data-testid="now-playing-bar"]
+    ){background-color:transparent!important;background-image:none!important}
+    body:is(.swb-proto-active,.swb-proto-color) :is(
+      .main-entityHeader-background,.main-entityHeader-backgroundColor,
+      .main-entityHeader-overlay,.main-actionBarBackground-background,
+      .main-home-homeHeader
+    )::before,
+    body:is(.swb-proto-active,.swb-proto-color) :is(
+      .main-entityHeader-background,.main-entityHeader-backgroundColor,
+      .main-entityHeader-overlay,.main-actionBarBackground-background,
+      .main-home-homeHeader
+    )::after{background-color:transparent!important;background-image:none!important}
+    /* Probe-derived full clear (Chrome/151 desktop build): every painting surface sits inside
+       .Root__top-container and is addressed by stable element IDs plus per-build hashed classes.
+       Clearing by structure and ID keeps this working without chasing hashed class names.
+       The structural rule deliberately sits at a low specificity (no IDs) so the rules after
+       it can restore specific surfaces; it sweeps the playback/volume scrubber track and fill
+       (Encore e-101040-progress-bar), which are explicitly restored below (owner decision:
+       readable seeking beats a fully blank bar). */
+    body:is(.swb-proto-active,.swb-proto-color) :is(.Root,.Root__top-container){background-color:transparent!important;background-image:none!important}
+    body:is(.swb-proto-active,.swb-proto-color) :is(.Root,.Root__top-container) :is(div,section,main,aside,nav,header,footer){background-color:transparent!important;background-image:none!important}
+    /* The four probe anchors live outside the element lists above on purpose: an ID inside an
+       :is() list would raise that whole rule's specificity and defeat these restorations. */
+    body:is(.swb-proto-active,.swb-proto-color) #main-view,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_LeftSidebar_Id,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id,
+    body:is(.swb-proto-active,.swb-proto-color) #global-nav-bar{background-color:transparent!important;background-image:none!important}
+    /* Restore the playback/volume scrubber track and fill (Spotify's own Encore classes and
+       variables) so seeking stays readable. The selectors deliberately repeat the structural
+       rule's ancestors: at bare-class specificity the restore (0,3,1) loses to the structural
+       clear (0,3,2) and the bars would stay invisible (caught by the Chromium computed-style
+       test). With the ancestors repeated the restore sits at (0,4,1) and wins. */
+    body:is(.swb-proto-active,.swb-proto-color) :is(.Root,.Root__top-container) .e-101040-progress-bar{background-color:var(--background-tinted-base,#3a3a3a)!important}
+    body:is(.swb-proto-active,.swb-proto-color) :is(.Root,.Root__top-container) .e-101040-progress-bar__indicator{background-color:var(--progress-bar-color,var(--background-tinted-base))!important}
+    /* The panel's own Canvas video is hidden by the panel-anchored rule below. A blanket
+       video/canvas hide inside .Root would also blank video podcasts (picture gone, audio
+       still playing), so no blanket rule exists. */
+    /* Menus, tooltips, modals and dialogs must stay solid. The list names this build's real
+       popup containers (probe-derived class, exact dialog root, and popup testids that END in
+       the family name) so buttons such as context-menu-button, menu-button or modal-trigger
+       are never overpainted by the net. Repeating the container prefix out-specifies the
+       structural clearing above (fail-safe mirrors the Off-mode guarantee). Note on mounts:
+       this build renders context menus in tippy portals and modal dialogs in .ReactModalPortal
+       containers, both direct children of body OUTSIDE the cleared .Root subtree, where
+       Spotify's own paint (encore theme background, GenericModal dim + #282828 card) already
+       applies untouched; the nets keep in-app popups solid and the #main z-index note above
+       keeps the body-mounted ones on top. */
+    body:is(.swb-proto-active,.swb-proto-color) :is(.Root,.Root__top-container) :is(
+      .main-contextMenu-menu,[data-testid="dialog-root"],
+      [data-testid$="-menu" i],[data-testid$="-modal" i],[data-testid$="-dialog" i],
+      [data-testid$="-tooltip" i],[data-testid$="-popover" i]
+    ){background-color:var(--background-elevated-base,#1f1f1f)!important;background-image:none!important}
+    /* Panel clearing anchored on the panel's own stable ID, independent of container ancestry:
+       the client update can move the panel out of .Root__top-container. Spotify paints the
+       panel through the aside itself, a ::before overlay, inner wrappers, scrim gradients
+       and its own Canvas <video>; img cover art and buttons are never cleared. */
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id::before,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id::after,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id ::before,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id ::after,
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id :is(div,section,main,aside,nav,header,footer){background-color:transparent!important;background-image:none!important}
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id :is(video,canvas){visibility:hidden!important}
+    /* The panel rules above carry an ID and would beat the generic popup net, so popups
+       rendered inside the panel get the same solid restoration anchored on the panel ID. */
+    body:is(.swb-proto-active,.swb-proto-color) #Desktop_PanelContainer_Id :is(
+      .main-contextMenu-menu,[data-testid="dialog-root"],
+      [data-testid$="-menu" i],[data-testid$="-modal" i],[data-testid$="-dialog" i],
+      [data-testid$="-tooltip" i],[data-testid$="-popover" i]
+    ){background-color:var(--background-elevated-base,#1f1f1f)!important;background-image:none!important}
+    /* #main is cleared by its own rule: an ID inside the :is() list above would raise that whole rule's
+       specificity above the restoring rules that follow (popup net, scrubber bars). */
+    body:is(.swb-proto-active,.swb-proto-color) #main{background-color:transparent!important;background-image:none!important}
+    /* #main must stay a stacking context (Spotify paints inside it with negative-z
+       pseudo-elements that must not sink behind the wallpaper), but its z-index must be 0,
+       NOT 2: Spotify mounts its modal dialogs (e.g. "Edit details") into persistent
+       body > .ReactModalPortal containers with no z-index of their own and relies on DOM
+       order to paint them above the app. At z-index 2 they sank underneath #main — they
+       rendered transparent with the tracklist showing through and every click landed on
+       the app instead of the dialog (owner report 2026-11-12, verified live in the
+       client). At z-index 0 everything above the wallpaper is decided by DOM order:
+       wallpaper layers (earlier body children) < #main < body-mounted portals
+       (.ReactModalPortal dialogs, tippy context menus) that Spotify appends last. */
+    body.swb-proto-active #main{position:relative!important;z-index:0}
+    body.swb-proto-color #main{
+      background:linear-gradient(115deg,color-mix(in srgb,var(--swb-color,#404050) 80%,#151515),#151515)!important
+    }
+    /* Control panel: a single straight row (owner request), anchored above the player bar.
+       The status label shrinks first (min-width:0 + ellipsis, full text on hover) so the
+       buttons and sliders keep their size; Art mode hides the wallpaper-only controls
+       (Next/Retry) to keep the row compact. */
+    #swb-proto-controls{position:fixed;right:16px;bottom:103px;z-index:2147483646;display:flex;align-items:center;
+       gap:4px;padding:6px 8px;background:#151515ee;border:1px solid #8887;color:#fff;border-radius:8px;
+       font:12px system-ui;box-shadow:0 3px 12px #0008;max-width:calc(100vw - 32px)}
+    #swb-proto-controls button{background:#323236;border:0;color:white;padding:5px 7px;border-radius:4px;cursor:pointer;font:11px system-ui;flex:none}
+    #swb-proto-controls button[aria-pressed="true"]{background:#1db954;color:#000}
+    #swb-proto-status{flex:0 1 auto;min-width:0;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ddd}
+    #swb-proto-controls input[type=range]{width:70px;accent-color:#1db954;cursor:pointer;vertical-align:middle;flex:none}
+    /* Collapse (opt-in): the chevron at the end of the row is the only thing left visible.
+       The class rule must beat the inline display values Art mode sets, hence !important.
+       :not() rather than :is(): an ID inside an :is() list is banned by the layering guard. */
+    #swb-proto-controls.swb-proto-collapsed>*:not(#swb-proto-collapse){display:none!important}
+    #swb-proto-collapse{flex:none;padding:5px 7px;font:12px system-ui;line-height:1}
+  `;
+  const style = document.createElement('style');style.id=id+'-style';style.textContent=css;document.head.appendChild(style);
+  const video = document.createElement('video');video.id=id+'-video';video.muted=true;video.loop=true;video.autoplay=true;video.playsInline=true;video.disablePictureInPicture=true;
+  const still = document.createElement('div');still.id=id+'-still';
+  const tint = document.createElement('div');tint.id=id+'-tint';
+  const album = document.createElement('div');album.id=id+'-album';album.classList.add('swb-proto-motion');
+  const canvas = document.createElement('video');canvas.id=id+'-canvas';canvas.muted=true;canvas.loop=true;canvas.autoplay=true;canvas.playsInline=true;canvas.disablePictureInPicture=true;
+  const canvasBg = document.createElement('video');canvasBg.id=id+'-canvasbg';canvasBg.muted=true;canvasBg.loop=true;canvasBg.autoplay=true;canvasBg.playsInline=true;canvasBg.disablePictureInPicture=true;
+  const scrim = document.createElement('div');scrim.id=id+'-scrim';
+  const focal = document.createElement('div');focal.id=id+'-focal';
+  const controls = document.createElement('div');controls.id=id+'-controls';
+  const label = document.createElement('span');label.id=id+'-status';label.textContent='Bridge: connecting';controls.appendChild(label);
+  // Mode persistence: the last chosen visual mode survives client restarts. Like swb-dim and
+  // swb-album this is a pure local visual preference - only the mode id is stored, never any
+  // track, cover or helper data - and only a known id is restored; anything else is Live.
+  let mode='Live';
+  try{
+    const savedMode=JSON.parse(window.localStorage.getItem('swb-mode')||'null');
+    if(savedMode&&typeof savedMode==='object'&&savedMode.version===1&&
+      ['Live','Color','Still','album-art','Off'].includes(savedMode.mode))mode=savedMode.mode;
+  }catch{}
+  let rev=null,bridgeStatus='Connecting',statusSuffix='',playback='Waiting for video',hasVideo=false,
+      mediaUrl=null,disposed=false,polling=false,connected=false,stillReady=false,videoPlaying=false,
+      playbackError=null,playbackFailed=false,posterLoader=null,
+      albumReady=false,coverLoader=null,lastCoverSeen,coverFailed=false,coverRetryTicks=0,
+      canvasReady=false,canvasPending=false,canvasFailed=false,canvasRetryCount=0,canvasRetryTicks=0,canvasSeq=0,
+      canvasAttempts=0,canvasGraphQLUnavailable=false,lastCanvasTrack=null,mainOk=false,mainMissingSince=0,rootNote='',
+      wallpaperStartAt=null,sourceDurationSec=null,phaseSyncable=false;
+  let pollAbort=null;
+  const buttons=[];
+  function renderStatus(){
+    if(disposed)return;
+    if(mode==='Live' && (hasVideo || playbackError)) {
+      label.textContent='Video: '+(playbackError||playback)+' · Helper: '+bridgeStatus+statusSuffix+rootNote;
+    } else if(mode==='album-art' && canvasReady) {
+      label.textContent='Art: Canvas motion · Helper: '+bridgeStatus+statusSuffix+rootNote;
+    } else if(mode==='album-art' && albumReady) {
+      label.textContent='Art: cover loaded · Helper: '+bridgeStatus+statusSuffix+rootNote;
+    } else if(mode==='album-art') {
+      label.textContent='Art: waiting for cover · Helper: '+bridgeStatus+statusSuffix+rootNote;
+    } else label.textContent='Bridge: '+bridgeStatus+statusSuffix+rootNote;
+    label.title=label.textContent; // the one-line panel ellipsizes the status; hover shows it all
+  }
+  function syncVideoSource(){
+    if(disposed)return;
+    if(mode==='Live'&&hasVideo&&mediaUrl){
+      if(video.src!==mediaUrl){videoPlaying=false;video.src=mediaUrl;playback='Loading';}
+    }else if(mode==='Off'&&video.src){
+      video.pause();video.removeAttribute('src');video.load();videoPlaying=false;playback='Stopped';
+    }
+  }
+  function updateVisuals(){
+    if(disposed)return;
+    const liveVideo=connected && mode==='Live' && hasVideo && videoPlaying && !playbackError;
+    const liveStill=connected && mode==='Live' && stillReady && !liveVideo;
+    const showStill=(connected && mode==='Still' && stillReady)||liveStill;
+    // Album Art is intentionally helper-independent: the cover comes from this client's own
+    // player, so unlike Live/Still it must not be gated on the helper connection. It is still
+    // fail-safe: without a verified (preloaded) cover, Spotify stays opaque. The Canvas layer
+    // rides on top of the same verified state: it only ever shows above the album wash, so a
+    // missing or failed canvas silently falls back to the static cover.
+    const showAlbum=mode==='album-art' && albumReady;
+    const showCanvas=mode==='album-art' && canvasReady;
+    const artVisible=showAlbum||showCanvas;
+    // Activation is fail-closed on the verified app root (review round 3): the clearing CSS
+    // makes Spotify's own surfaces transparent, so without a live, order-verified #main the
+    // backdrop would paint over the client's UI — the exact failure the mount walk exists
+    // to prevent. mainOk is set only by mount(), after the order check holds. Every layer
+    // display follows the gated state too: no backdrop pixel may show without a verified
+    // root, even beneath Spotify's own opaque surfaces.
+    const active=(liveVideo||showStill||artVisible)&&mainOk;
+    document.body.classList.toggle('swb-proto-active',active);
+    document.body.classList.toggle('swb-proto-color',mode==='Color' && connected && mainOk);
+    video.style.display=(liveVideo&&mainOk)?'block':'none';
+    still.style.display=(showStill&&mainOk)?'block':'none';
+    tint.style.display=active && mode==='Live'?'block':'none';
+    album.style.display=(showAlbum&&mainOk)?'block':'none';
+    canvas.style.display=(showCanvas&&mainOk)?'block':'none';
+    scrim.style.display=(artVisible&&mainOk)?'block':'none';
+    focal.style.display=(artVisible&&mainOk) && albumStyle==='immersive'?'block':'none';
+    // Canvas presentation and playing-cover behavior (owner request 2026-11-15): Fit/Fill
+    // is a pure class toggle (Fit letterboxes via object-fit:contain; the ambient copy
+    // below shows through the transparent bars), and the crisp cover only shrinks into
+    // its corner while the canvas is actually playing — never while it is merely ready
+    // or failed. Both revert by themselves when the canvas stops.
+    canvas.classList.toggle('swb-proto-fit',canvasFit);
+    focal.classList.toggle('swb-proto-corner',showCanvas&&mainOk);
+    const artUI=mode==='album-art';
+    styleBtn.style.display=artUI?'':'none';
+    fitBtn.style.display=artUI?'':'none';
+    canvasBtn.style.display=artUI?'':'none';
+    blurSlider.style.display=artUI?'':'none';
+    darkSlider.style.display=artUI?'':'none';
+    resetBtn.style.display=artUI?'':'none';
+    // Next/Retry act on the Wallpaper Engine wallpaper, which Art mode does not show;
+    // hiding them keeps the single-row panel compact (they return in every other mode).
+    nextBtn.style.display=artUI?'none':'';
+    retryBtn.style.display=artUI?'none':'';
+    syncCanvasAmbient();
+    renderStatus();
+  }
+  // Circular distance between two loop positions: a wrap (0.05 vs 2.95 on a 3 s loop) is
+  // near-zero distance, not drift.
+  function loopDistance(a,b,dur){
+    const d=Math.abs(a-b)%dur;
+    return Math.min(d,dur-d);
+  }
+  // Phase alignment with the desktop copy (v0.2.8): both players loop the same file, so
+  // seeking the copy to (now - anchor) % source duration lands it near Wallpaper Engine's
+  // phase. Called on every real source load AND on every resume after a pause (hide/show,
+  // a Live→Still→Live round trip, a failed poll, a root wait): loadedmetadata fires once
+  // per load, so a resume-only seek left the stale playhead in place (review finding 1).
+  // A circular distance of <=0.5 s is left alone, so a loop wrap is never mistaken for
+  // drift and a no-op resume issues no seek.
+  function alignPhase(){
+    if(disposed||!phaseSyncable||wallpaperStartAt===null)return;
+    if(typeof Date==='undefined'||!Date||typeof Date.now!=='function')return;
+    const dur=video.duration;
+    if(typeof dur!=='number'||!isFinite(dur)||dur<=0)return;
+    // The desktop reduces (now-anchor) modulo the SOURCE duration, which can differ
+    // slightly from the copy's duration: a proxied rendition is retimed and verified only
+    // within max(0.75 s, 3%). Reducing modulo the copy duration would bake that difference
+    // into every seek (review finding 3). An old helper publishes no source duration, so
+    // the copy duration remains the fallback.
+    const srcDur=typeof sourceDurationSec==='number'&&isFinite(sourceDurationSec)&&sourceDurationSec>0?sourceDurationSec:dur;
+    const offsetMs=Date.now()-wallpaperStartAt;
+    if(!(offsetMs>=0))return;
+    let target=(offsetMs/1000)%srcDur;
+    if(target>=dur)target%=dur;
+    const current=video.currentTime;
+    if(typeof current!=='number'||!isFinite(current))return;
+    if(loopDistance(current,target,srcDur)<=0.5)return;
+    try{video.currentTime=target;}catch{}
+  }
+  function playVideo(){
+    // A root the mount has not verified (or an active wait for it) keeps the wallpaper
+    // layers hidden: no hidden video may decode for an audience that cannot exist
+    // (round-3 review — the hidden Live video kept playing during the wait).
+    if(disposed||rootWaiting||!mainOk||mode!=='Live'||document.hidden||!connected||!hasVideo||playbackFailed)return;
+    syncVideoSource();
+    // A resume replays the source that is already loaded: pause()/play() do not fire
+    // loadedmetadata, so the phase must be aligned here too (review finding 1). The guard
+    // matches a metadata-loaded, not-yet-playing element; a fresh syncVideoSource() with
+    // a new source has no metadata yet and is left to the loadedmetadata listener.
+    if(video.paused&&video.readyState>=1)alignPhase();
+    const started=video.play();
+    if(started && typeof started.catch==='function') started.catch(e=>{
+      if(disposed||mode!=='Live'||e?.name==='AbortError')return;
+      videoPlaying=false;
+      const mediaDetail=video.error?.message ? ': '+video.error.message : '';
+      playbackFailed=true;
+      if(!playbackError)playbackError='Play failed: '+(e?.name||'unknown')+mediaDetail;
+      updateVisuals();
+    });
+  }
+  video.addEventListener('playing',()=>{
+    videoPlaying=true;playback='Playing';playbackError=null;playbackFailed=false;updateVisuals();
+  });
+  video.addEventListener('waiting',()=>{
+    videoPlaying=false;if(!playbackError)playback='Buffering';updateVisuals();
+  });
+  video.addEventListener('stalled',()=>{
+    videoPlaying=false;if(!playbackError)playback='Stalled';updateVisuals();
+  });
+  video.addEventListener('error',()=>{
+    videoPlaying=false;playbackFailed=true;
+    playbackError='Error code '+(video.error?.code??'?')+': '+(video.error?.message||'check compatibility');
+    updateVisuals();
+  });
+  video.addEventListener('loadedmetadata',alignPhase);
+  function syncMode(){
+    if(disposed)return;
+    for(const [name,b] of buttons)b.setAttribute('aria-pressed',String(name===mode));
+    syncVideoSource();
+    if(mode!=='Live'){video.pause();videoPlaying=false;}
+    // The canvas only belongs to Art: pausing keeps the current loop warm for the round
+    // trip back into Art, while Off releases the resource entirely (same as the Live video).
+    if(mode!=='album-art'){canvas.pause();canvasReady=false;canvasPending=false;updateVisuals();}
+    if(mode==='Off'&&canvas.src){canvas.pause();canvas.removeAttribute('src');canvas.load();}
+    if(mode==='Off'&&canvasBg.src){canvasBg.pause();canvasBg.removeAttribute('src');canvasBg.load();}
+    updateVisuals();
+    if(mode==='Live')playVideo();
+    // Recovery replay for the Art canvas: the wait paused it with its source kept (round-3
+    // review), so the verified root's return restarts the same loop without a re-fetch —
+    // the same contract the Live video gets from playVideo above.
+    if(mode==='album-art'&&canvas.src&&!canvasFailed&&!rootWaiting&&mainOk&&!document.hidden)canvas.play();
+    // Self-heal: a transient play failure (brief network blip, decoder hiccup) set
+    // playbackFailed permanently and previously required user action to clear. Clearing it
+    // here lets playVideo() retry on the next poll (~2 s backoff) so the wallpaper recovers
+    // by itself; play() on an already-playing loop is a no-op in Chromium.
+    if(mode==='Live'&&hasVideo&&mediaUrl&&playbackFailed){playbackFailed=false;playbackError=null;}
+    // Cover refresh is deliberately NOT called here: poll() already refreshes every ~2s and
+    // the songchange handler refreshes on track changes; duplicating it inside syncMode made
+    // every poll tick run refreshCover twice, which double-counted the failed-cover retry
+    // ticks. The Art button refreshes explicitly when the user enters the mode (line below).
+    if(mode==='Off')document.body.style.removeProperty('--swb-color');
+  }
+  function loadPoster(url,expectedRevision){
+    stillReady=false;still.style.backgroundImage='';posterLoader=null;
+    updateVisuals();
+    if(!url)return;
+    // Image loading must complete before the underlying Spotify surfaces are made transparent.
+    // The revision query defeats stale caches when a poster changes under a stable helper URL.
+    const separator=url.includes('?')?'&':'?';
+    const fullUrl=url+separator+'rev='+encodeURIComponent(expectedRevision);
+    const loader=document.createElement('img');posterLoader=loader;
+    loader.onload=()=>{
+      if(disposed||posterLoader!==loader||rev!==expectedRevision)return;
+      still.style.backgroundImage='url("'+fullUrl.replace(/"/g,'%22')+'")';
+      stillReady=true;updateVisuals();
+    };
+    loader.onerror=()=>{
+      if(disposed||posterLoader!==loader||rev!==expectedRevision)return;
+      stillReady=false;still.style.backgroundImage='';updateVisuals();
+    };
+    loader.src=fullUrl;
+  }
+  // Internal identifier for the fifth mode is 'album-art' (architecture contract); 'Art' is
+  // only the button label.
+  for(const [name,text] of [['Live','Live'],['Color','Color'],['Still','Still'],['album-art','Art'],['Off','Off']]){
+    const b=document.createElement('button');b.textContent=text;
+    b.onclick=()=>{if(name==='Live')playbackFailed=false;mode=name;try{window.localStorage.setItem('swb-mode',JSON.stringify({version:1,mode}));}catch{}syncMode();if(name==='album-art'){refreshCover();refreshCanvas();}};controls.appendChild(b);buttons.push([name,b]);
+  }
+  const nextBtn=document.createElement('button');nextBtn.textContent='Next';nextBtn.title='Advance Wallpaper Engine playlist';
+  nextBtn.onclick=async()=>{
+    try{
+      const r=await fetch(ROOT+'/v1/action/next?key='+encodeURIComponent(KEY),{method:'POST'});
+      if(!r.ok)throw Error('HTTP '+r.status);
+      const data=await r.json();bridgeStatus=data.message||'Next command sent';statusSuffix='';renderStatus();
+    }catch{bridgeStatus='Next unavailable';statusSuffix='';renderStatus();}
+  };
+  controls.appendChild(nextBtn);
+  const retryBtn=document.createElement('button');retryBtn.textContent='Retry';retryBtn.title='Retry wallpaper preparation after a failure';
+  retryBtn.onclick=async()=>{
+    try{const r=await fetch(ROOT+'/v1/action/retry?key='+encodeURIComponent(KEY),{method:'POST'});
+      if(!r.ok)throw Error('HTTP '+r.status);
+      const data=await r.json();bridgeStatus=data.message||'Retry requested';statusSuffix='';renderStatus();
+    }catch{bridgeStatus='Retry unavailable';statusSuffix='';renderStatus();}
+  };
+  controls.appendChild(retryBtn);
+  // Readability control: dims the wallpaper itself (never Spotify text/icons) and persists locally.
+  const dimSlider=document.createElement('input');dimSlider.type='range';
+  dimSlider.min='15';dimSlider.max='100';dimSlider.title='Wallpaper brightness (15–100%)';
+  let dim=65;
+  try{const saved=Number(window.localStorage.getItem('swb-dim'));if(Number.isFinite(saved)&&saved>=15&&saved<=100)dim=saved;}catch{}
+  dimSlider.value=String(dim);
+  function applyDim(){
+    const filter='brightness('+(dim/100)+')';
+    video.style.filter=filter;still.style.filter=filter;canvas.style.filter=filter;
+    canvasBg.style.filter='blur(28px) '+filter;
+  }
+  applyDim();
+  dimSlider.oninput=()=>{dim=Math.min(100,Math.max(15,Number(dimSlider.value)||65));applyDim();applyAlbumStyle();try{window.localStorage.setItem('swb-dim',String(dim));}catch{}};
+  controls.appendChild(dimSlider);
+  // ---- Album Art Backdrop ('album-art') -----------------------------------------------
+  // Cover art comes only from this client's own player metadata or UI — never account APIs,
+  // never Wallpaper Engine — so the mode works with the helper disconnected. Only visual
+  // preferences (style/blur/darkness) are persisted locally; never track or cover data.
+  const artDefaults={ambient:{blur:22,darkness:45},immersive:{blur:22,darkness:45}};
+  let albumStyle='ambient',albumPrefs={ambient:{blur:22,darkness:45},immersive:{blur:22,darkness:45}};
+  try{
+    const saved=JSON.parse(window.localStorage.getItem('swb-album')||'null');
+    if(saved&&typeof saved==='object'){
+      if(saved.style==='ambient'||saved.style==='immersive')albumStyle=saved.style;
+      for(const key of ['ambient','immersive']){
+        if(saved[key]&&typeof saved[key]==='object'){
+          const b=Number(saved[key].blur),d=Number(saved[key].darkness);
+          if(Number.isFinite(b)&&b>=0&&b<=50)albumPrefs[key].blur=Math.round(b);
+          if(Number.isFinite(d)&&d>=0&&d<=100)albumPrefs[key].darkness=Math.round(d);
+        }
+      }
+    }
+  }catch{}
+  function saveAlbumPrefs(){
+    try{window.localStorage.setItem('swb-album',JSON.stringify({version:1,style:albumStyle,
+      ambient:{blur:albumPrefs.ambient.blur,darkness:albumPrefs.ambient.darkness},
+      immersive:{blur:albumPrefs.immersive.blur,darkness:albumPrefs.immersive.darkness}}));}catch{}
+  }
+  function applyAlbumStyle(){
+    const p=albumPrefs[albumStyle];
+    const blur=Math.min(50,Math.max(0,Math.round(Number(p.blur)||0)));
+    const dark=Math.min(100,Math.max(0,Math.round(Number(p.darkness)||0)))/100;
+    album.style.filter='blur('+blur+'px) brightness('+(dim/100)+')';
+    if(albumStyle==='immersive'){
+      const inner=(dark*0.7).toFixed(3),edge=Math.min(1,dark+0.3).toFixed(3);
+      scrim.style.background='radial-gradient(ellipse at center,rgba(0,0,0,'+inner+') 40%,rgba(0,0,0,'+edge+') 100%)';
+    }else{
+      scrim.style.background='rgba(0,0,0,'+dark.toFixed(3)+')';
+    }
+    updateVisuals();
+  }
+  const styleBtn=document.createElement('button');
+  const refreshStyleBtn=()=>{styleBtn.textContent='Style: '+(albumStyle==='ambient'?'Ambient':'Immersive');};
+  styleBtn.title='Switch between Ambient (soft blurred full-bleed art) and Immersive (crisp focal art over blurred edges)';
+  styleBtn.onclick=()=>{albumStyle=albumStyle==='ambient'?'immersive':'ambient';refreshStyleBtn();syncAlbumSliders();applyAlbumStyle();saveAlbumPrefs();};
+  refreshStyleBtn();styleBtn.style.display='none';controls.appendChild(styleBtn);
+  // ---- Canvas presentation (Fit/Fill) and the canvas on/off switch ------------------------
+  // Fit (default) shows the whole portrait video sharp, letterboxed over the blurred
+  // ambient copy; Fill is the previous full-window crop. The switch turns the animated
+  // Canvas off entirely — on by default (the opt-out direction keeps the feature visible
+  // while making the relay easy to refuse). Both live under their own versioned key
+  // (swb-canvas), separate from the cover-art prefs, booleans only — never track, cover
+  // or helper data. A legacy payload without an `on` flag stays on (on!==false).
+  let canvasFit=true,canvasOn=true;
+  try{
+    const savedCanvas=JSON.parse(window.localStorage.getItem('swb-canvas')||'null');
+    if(savedCanvas&&typeof savedCanvas==='object'&&savedCanvas.version===1){
+      if(savedCanvas.fill===true)canvasFit=false;
+      canvasOn=savedCanvas.on!==false;
+    }
+  }catch{}
+  function saveCanvasPref(){try{window.localStorage.setItem('swb-canvas',JSON.stringify({version:1,fill:!canvasFit,on:canvasOn}));}catch{}}
+  const fitBtn=document.createElement('button');
+  const refreshFitBtn=()=>{fitBtn.textContent=canvasFit?'Fit':'Fill';fitBtn.setAttribute('aria-pressed',String(canvasFit));};
+  fitBtn.title='Canvas presentation: Fit shows the whole portrait video sharp over its blurred copy; Fill crops it to the full window';
+  fitBtn.onclick=()=>{canvasFit=!canvasFit;refreshFitBtn();saveCanvasPref();updateVisuals();};
+  refreshFitBtn();fitBtn.style.display='none';controls.appendChild(fitBtn);
+  const canvasBtn=document.createElement('button');
+  const refreshCanvasBtn=()=>{canvasBtn.textContent=canvasOn?'Canvas on':'Canvas off';canvasBtn.setAttribute('aria-pressed',String(canvasOn));};
+  canvasBtn.title='The animated Canvas backdrop, relayed through the local helper; switch off to keep the static cover only';
+  canvasBtn.onclick=()=>{canvasOn=!canvasOn;refreshCanvasBtn();saveCanvasPref();
+    // Off releases the loop and its mirror immediately and every later refresh skips all
+    // canvas work (no query, no fetch). On re-resolves the current track right away.
+    // Off also bumps canvasSeq so a GraphQL continuation already in flight can never
+    // apply its answer to a switched-off canvas (review round 3, bug 1).
+    if(canvasOn){lastCanvasTrack=null;refreshCanvas();}else{canvasSeq++;loadCanvas(null);}
+    updateVisuals();};
+  refreshCanvasBtn();canvasBtn.style.display='none';controls.appendChild(canvasBtn);
+  function syncAlbumSliders(){blurSlider.value=String(albumPrefs[albumStyle].blur);darkSlider.value=String(albumPrefs[albumStyle].darkness);}
+  const blurSlider=document.createElement('input');blurSlider.type='range';blurSlider.min='0';blurSlider.max='50';blurSlider.step='1';
+  blurSlider.setAttribute('aria-label','Backdrop blur in pixels');
+  blurSlider.title='Backdrop blur (0–50px), applied to the backdrop fill; double-click resets this style';
+  blurSlider.style.display='none';
+  blurSlider.oninput=()=>{const v=Math.min(50,Math.max(0,Math.round(Number(blurSlider.value)||0)));albumPrefs[albumStyle].blur=v;blurSlider.value=String(v);applyAlbumStyle();saveAlbumPrefs();};
+  blurSlider.ondblclick=resetStyle;
+  controls.appendChild(blurSlider);
+  const darkSlider=document.createElement('input');darkSlider.type='range';darkSlider.min='0';darkSlider.max='100';darkSlider.step='1';
+  darkSlider.setAttribute('aria-label','Backdrop darkness in percent');
+  darkSlider.title='Backdrop darkness (0–100%); double-click resets this style';
+  darkSlider.style.display='none';
+  darkSlider.oninput=()=>{const v=Math.min(100,Math.max(0,Math.round(Number(darkSlider.value)||0)));albumPrefs[albumStyle].darkness=v;darkSlider.value=String(v);applyAlbumStyle();saveAlbumPrefs();};
+  darkSlider.ondblclick=resetStyle;
+  controls.appendChild(darkSlider);
+  const resetBtn=document.createElement('button');resetBtn.textContent='Reset';
+  resetBtn.title='Reset this style to 22px blur and 45% darkness (the other style keeps its preferences)';
+  resetBtn.style.display='none';
+  resetBtn.onclick=resetStyle;
+  controls.appendChild(resetBtn);
+  function resetStyle(){
+    albumPrefs[albumStyle]={blur:artDefaults[albumStyle].blur,darkness:artDefaults[albumStyle].darkness};
+    syncAlbumSliders();applyAlbumStyle();saveAlbumPrefs();
+  }
+  syncAlbumSliders();applyAlbumStyle();
+  // ---- control-row collapse (opt-in) ---------------------------------------------------
+  // One chevron at the end of the single row; while collapsed the CSS class hides everything
+  // else. The choice is stored locally like the other UI preferences.
+  const collapseBtn=document.createElement('button');collapseBtn.id=id+'-collapse';
+  let collapsed=false;
+  try{
+    const savedUi=JSON.parse(window.localStorage.getItem('swb-ui')||'null');
+    if(savedUi&&typeof savedUi==='object'&&savedUi.version===1&&savedUi.collapsed===true)collapsed=true;
+  }catch{}
+  const applyCollapsed=()=>{
+    collapseBtn.textContent=collapsed?'›':'‹';
+    collapseBtn.title=collapsed?'Show the wallpaper controls':'Hide the wallpaper controls';
+    collapseBtn.setAttribute('aria-expanded',String(!collapsed));
+    controls.classList.toggle('swb-proto-collapsed',collapsed);
+  };
+  collapseBtn.onclick=()=>{collapsed=!collapsed;try{window.localStorage.setItem('swb-ui',JSON.stringify({version:1,collapsed}));}catch{}applyCollapsed();};
+  applyCollapsed();controls.appendChild(collapseBtn);
+  // ---- cover acquisition ---------------------------------------------------------------
+  function toCoverHttps(u){
+    if(typeof u!=='string')return u;
+    // Some item shapes carry Spotify image URIs instead of https URLs (field values are not
+    // guaranteed either way); the i.scdn.co host serves the same asset by id.
+    if(u.startsWith('spotify:image:'))return 'https://i.scdn.co/image/'+u.slice('spotify:image:'.length);
+    return u;
+  }
+  function getCoverUrl(){
+    // Validated against this client's own code: Spicetify's wrapper keeps the player state in
+    // Spicetify.Player.data (item can be null) and fires 'songchange' on Spicetify.Player for
+    // track changes; item metadata exposes image_url/_small/_large/_xlarge_url.
+    const item=window.Spicetify?.Player?.data?.item;
+    const meta=item&&typeof item==='object'?item.metadata:null;
+    if(meta&&typeof meta==='object'){
+      const isArt=v=>typeof v==='string'&&(/^https:\/\//.test(v)||v.startsWith('spotify:image:'));
+      for(const c of [meta.image_xlarge_url,meta.image_large_url,meta.image_url,meta.image_small_url]){
+        if(isArt(c))return toCoverHttps(c);
+      }
+      const images=meta.images; // defensive: some item shapes expose {xlarge:{url},...}
+      if(images&&typeof images==='object'){
+        for(const k of ['xlarge','large','medium','small','xsmall']){
+          const u=images[k]&&images[k].url;
+          if(isArt(u))return toCoverHttps(u);
+        }
+      }
+    }
+    // DOM fallback: the bottom-bar now-playing cover (testids from dwp-now-playing-bar.js).
+    if(typeof document.querySelector==='function'){
+      const img=document.querySelector('div[data-testid="now-playing-widget"] img,div[data-testid="cover-art-container"] img');
+      const src=img&&(img.currentSrc||img.src);
+      if(typeof src==='string'&&/^https:\/\//.test(src))return src;
+    }
+    return null;
+  }
+  function upgradeCoverUrl(u){
+    // Spotify's own album-cover size map (xpui-modules.js): 00004851=64px, 00001e02=300px,
+    // 0000b273=640px (jpg group). Rewriting the size code requests the same artwork at 640px;
+    // if that variant is missing, the preload fails and the original URL is tried next.
+    const m=/^(https:\/\/i\.scdn\.co\/image\/ab67616d0000)(4851|1e02)([0-9a-f]+)$/.exec(typeof u==='string'?u:'');
+    return m?m[1]+'b273'+m[3]:u;
+  }
+  function loadCover(url){
+    // Never present an unrelated old album as current: a new (or missing) cover clears the
+    // verified state first; the backdrop returns only once the replacement image has loaded.
+    albumReady=false;album.style.backgroundImage='';focal.style.backgroundImage='';updateVisuals();
+    if(!url)return;
+    const first=upgradeCoverUrl(url);
+    const candidates=first===url?[url]:[first,url];
+    const tryNext=i=>{
+      if(disposed||i>=candidates.length){coverLoader=null;return;}
+      const candidate=candidates[i];
+      const loader=document.createElement('img');coverLoader=loader;
+      loader.onload=()=>{
+        if(disposed||coverLoader!==loader)return;
+        const safe='url("'+candidate.replace(/"/g,'%22')+'")';
+        album.style.backgroundImage=safe;focal.style.backgroundImage=safe;
+        coverFailed=false;albumReady=true;updateVisuals();
+      };
+      loader.onerror=()=>{
+        if(disposed||coverLoader!==loader)return;
+        coverLoader=null;
+        if(i+1>=candidates.length)coverFailed=true; // every candidate failed: allow periodic retry
+        tryNext(i+1);
+      };
+      loader.src=candidate;
+    };
+    tryNext(0);
+  }
+  function refreshCover(){
+    // Skip work while Spotify is hidden; the next visible poll catches the cover up.
+    if(document.hidden)return;
+    const url=getCoverUrl();
+    if(url!==lastCoverSeen){lastCoverSeen=url;coverRetryTicks=0;loadCover(url);return;}
+    // If every candidate for the current artwork failed (e.g. a transient network error),
+    // retry the same artwork periodically instead of leaving Art stuck on 'waiting for
+    // cover' until the next track; 15 polls at ~2s keeps the CDN un-hammered.
+    if(url&&coverFailed&&++coverRetryTicks>=15){coverRetryTicks=0;loadCover(url);}
+  }
+  // ---- Canvas Backdrop acquisition -----------------------------------------------------
+  // Same contract as the cover: the canvas URL comes only from this client's own player state
+  // or the client's own GraphQL plumbing (Spicetify.GraphQL.Definitions.canvas is the query the
+  // now-playing view itself registers and runs; verified live 2026-11-14). No account APIs, no
+  // Wallpaper Engine, nothing about the track or canvas is persisted or logged.
+  // Verified shapes: metadata keys canvas.type / canvas.url / canvas.fileId, video type
+  // VIDEO_LOOPING_RANDOM, and a direct https://canvaz.scdn.co/upload/.../*.cnvs.mp4 URL.
+  // Only VIDEO types animate the backdrop; a track without a canvas (or with an image or
+  // GIF canvas) keeps the static cover fallback. Motion additionally uses the helper: this
+  // client build cannot decode the canvas H.264 MP4 in its media element, MediaSource or
+  // WebCodecs (all verified live 2026-11-14), so the validated URL is relayed to the helper,
+  // which transcodes it to the WebM family the Live wallpaper already plays. Helper down:
+  // the video keeps failing and the static cover fallback stays in charge.
+  const CANVAS_URL=/^https:\/\/canvaz\.scdn\.co\/upload\/[a-z]+\/[A-Za-z0-9]+\/video\/[0-9a-f]+\.cnvs\.mp4$/;
+  function validCanvasUrl(type,url){
+    return typeof type==='string'&&/^VIDEO/i.test(type)&&typeof url==='string'&&CANVAS_URL.test(url);
+  }
+  function loadCanvas(url){
+    // The switch is authoritative: while it is off, no URL may reach the element, whatever
+    // path is still holding a resolved canvas URL (review round 3, bug 1).
+    if(!canvasOn)url=null;
+    // Fail-safe identical to the cover: the verified state drops first, the layer returns
+    // only once the replacement video is actually playing; the album wash below stays.
+    canvasReady=false;canvasPending=false;updateVisuals();
+    if(!url){
+      canvasFailed=false;
+      canvas.pause();canvas.removeAttribute('src');canvas.load();
+      updateVisuals(); // re-run after the release so the ambient mirror drops the loop too
+      return;
+    }
+    canvasPending=true;
+    // Relay through the local helper: it re-validates the same URL shape before fetching, and
+    // answers with a WebM rendition held in its process memory (session scope only).
+    canvas.src=ROOT+'/v1/canvas?key='+encodeURIComponent(KEY)+'&src='+encodeURIComponent(url);
+    canvas.load();
+    // A root that is unverified or being waited for keeps every layer hidden: the fresh
+    // loop stays warm — its source is kept, like the video's — but must not decode for an
+    // audience that cannot exist (round-3 review). The recovery syncMode replay starts it
+    // once the root is verified.
+    if(rootWaiting||!mainOk)return;
+    const started=canvas.play();
+    if(started&&typeof started.catch==='function')started.catch(e=>{
+      if(disposed||e?.name==='AbortError')return;
+      // Muted+playsInline autoplay is allowed in Chromium; any other rejection means the
+      // loop cannot play, so the static cover fallback stays in charge. The failure is
+      // recorded even when the pending flag already dropped (a late rejection after a poll
+      // re-ran) so the retry latch engages — but never for a released canvas (src removed
+      // while the rejection was in flight): that is teardown, not a failure.
+      if(canvas.src){canvasPending=false;canvasFailed=true;updateVisuals();}
+    });
+  }
+  canvas.addEventListener('playing',()=>{
+    if(disposed||!canvas.src)return;
+    // A loop that actually plays proves the relay end-to-end: clear the failure state and
+    // the per-track retry budget with it.
+    canvasPending=false;canvasFailed=false;canvasRetryCount=0;canvasRetryTicks=0;canvasReady=true;updateVisuals();
+  });
+  canvas.addEventListener('error',()=>{
+    // A release (src removed) fires error too; only a real failure of a live source counts,
+    // and it counts even when the pending flag already dropped — otherwise a canvas that
+    // loads, plays and then dies would wedge silently until the next track.
+    if(disposed||!canvas.src)return;
+    canvasReady=false;canvasPending=false;canvasFailed=true;updateVisuals();
+  });
+  function syncCanvasAmbient(){
+    if(disposed)return;
+    // The Fit presentation's side fill: a second decode of the same rendition, blurred
+    // hard, visible only while Fit is active and the sharp copy is verified. Fill covers
+    // the whole window, so the mirror idles there (paused, source kept warm). It is
+    // released whenever the sharp copy is (Off, left Art, no canvas for the track).
+    const want=mainOk&&canvasFit&&mode==='album-art'&&canvasReady&&!!canvas.src;
+    canvasBg.style.display=want?'block':'none';
+    if(!want){
+      // Invisible in every !want state (Fill covers the window, Art left, canvas gone):
+      // pause. The mirror's source is dropped only when the sharp copy was released too.
+      if(!canvas.src&&canvasBg.src){canvasBg.pause();canvasBg.removeAttribute('src');canvasBg.load();}
+      else canvasBg.pause();
+      return;
+    }
+    if(canvasBg.src!==canvas.src){canvasBg.src=canvas.src;canvasBg.load();}
+    if(document.hidden||canvas.paused){canvasBg.pause();return;}
+    const started=canvasBg.play();
+    if(started&&typeof started.catch==='function')started.catch(()=>{});
+    // Small loop-phase drift is invisible under 28px of blur; a visible one snaps back
+    // here (updateVisuals runs on every ~2 s poll and on every canvas state change). The
+    // snap is skipped while the mirror is still seeking: issuing a second seek before the
+    // first one lands is what produced the visible stutter this guard removes.
+    if(Math.abs((canvasBg.currentTime||0)-(canvas.currentTime||0))>0.35&&!canvasBg.seeking)canvasBg.currentTime=canvas.currentTime;
+  }
+  async function fetchCanvasViaGraphQL(uri,seq){
+    const g=window.Spicetify&&window.Spicetify.GraphQL;
+    const def=g&&g.Definitions&&g.Definitions.canvas;
+    if(!def||typeof g.Request!=='function'){
+      // Unavailable must release the current loop like any other "no canvas" answer —
+      // otherwise the previous track's canvas would keep playing over the new track.
+      // The definition may simply register late (early client start): mark the track
+      // retryable so the ~15-tick window re-probes it instead of losing the canvas for the
+      // whole track. loadCanvas(null) clears canvasFailed, so this flag is set after it.
+      canvasGraphQLUnavailable=true;loadCanvas(null);canvasFailed=true;return;
+    }
+    try{
+      const res=await g.Request(def,{trackUri:uri});
+      // The switch is part of the guard: an answer that arrives after the user switched
+      // the canvas off must be dropped, not applied (review round 3, bug 1).
+      if(disposed||seq!==canvasSeq||mode!=='album-art'||!canvasOn)return;
+      const tu=res&&res.data&&res.data.trackUnion;
+      const c=tu&&tu.canvas;
+      loadCanvas(validCanvasUrl(c&&c.type,c&&c.url)?c.url:null);
+    }catch{
+      // Network or query failure behaves exactly like "no canvas": static cover fallback.
+      // Unlike a genuine "no canvas" answer, the failure is recorded so the capped retry
+      // re-probes the query instead of treating the track as canvas-less for good.
+      if(!disposed&&canvasOn&&seq===canvasSeq&&mode==='album-art'){loadCanvas(null);canvasFailed=true;}
+    }
+  }
+  function resolveCanvas(item){
+    canvasSeq++;
+    const seq=canvasSeq;
+    const meta=item&&typeof item==='object'?item.metadata:null;
+    if(meta&&typeof meta==='object'&&validCanvasUrl(meta['canvas.type'],meta['canvas.url'])){
+      loadCanvas(meta['canvas.url']);
+      return;
+    }
+    // Metadata silent (or an image/GIF canvas): ask the client's own canvas query. If that
+    // is unavailable or answers "none", the static cover fallback simply stays.
+    if(item&&typeof item.uri==='string'&&!canvasGraphQLUnavailable)void fetchCanvasViaGraphQL(item.uri,seq);
+    else loadCanvas(null);
+  }
+  function refreshCanvas(){
+    // Skip work while Spotify is hidden; the next visible poll catches the canvas up.
+    // Canvas resolution also only runs inside Art mode (leaving Art resets the cache so
+    // the next refresh re-resolves instead of trusting a released video element); the
+    // cover is tracked in every mode because its data is already in memory, while a
+    // canvas would fetch an mp4 the user is not looking at.
+    if(document.hidden)return;
+    if(mode!=='album-art'||!canvasOn||rootWaiting){
+      // Leaving Art (or the switch off) resets the cache so the next active refresh
+      // re-resolves instead of trusting a released video element; the cover is tracked in
+      // every mode because its data is already in memory, while a canvas would fetch an
+      // mp4 the user is not looking at — or asked not to fetch at all. While waiting for
+      // the app root the layers cannot show, so no canvas work happens either. If a
+      // source still sits on the element (a continuation that raced the switch), release
+      // it here too: the switch label must never disagree with the element state.
+      lastCanvasTrack=null;canvasFailed=false;canvasRetryCount=0;canvasRetryTicks=0;canvasAttempts=0;
+      if(canvas.src)loadCanvas(null);
+      return;
+    }
+    const item=window.Spicetify&&window.Spicetify.Player&&window.Spicetify.Player.data&&window.Spicetify.Player.data.item;
+    const uri=item&&typeof item==='object'?item.uri:null;
+    if(uri!==lastCanvasTrack){
+      lastCanvasTrack=uri;canvasFailed=false;canvasRetryCount=0;canvasRetryTicks=0;canvasAttempts=0;canvasGraphQLUnavailable=false;resolveCanvas(item);
+      return;
+    }
+    // A canvas that failed to load or play is retried with a growing backoff (15/30/60
+    // polls ≈ 30/60/120 s) and at most 3 backoff windows per track — like the cover's
+    // retry, but capped so a persistent failure stops polling the client's own query
+    // endpoint. The GraphQL-unavailable latch re-arms per attempt, so a query that
+    // registers late is still re-probed; the backoff counters reset on every track change
+    // and on a playing loop. A playing loop deliberately does NOT reset canvasAttempts:
+    // the absolute per-track attempt counter (8 total) is what stops a play-briefly-then-
+    // error loop from retrying forever with one helper request per cycle (review round 3,
+    // bug 4). It resets only on a track change or when the switch re-enables.
+    if(uri&&canvasFailed&&canvasRetryCount<3&&canvasAttempts<8&&++canvasRetryTicks>=(15<<Math.min(canvasRetryCount,2))){
+      canvasAttempts++;canvasRetryCount++;canvasRetryTicks=0;canvasGraphQLUnavailable=false;resolveCanvas(item);
+    }
+  }
+  // Track-change observation: the verified 'songchange' event (Spicetify.Player is the dispatch
+  // target) plus a per-poll URL comparison that also covers a late-loading Spicetify wrapper
+  // or a client without the event.
+  let spPlayer=null,spPlayerBound=false;
+  function onSongchange(){refreshCover();refreshCanvas();}
+  function bindSpicetify(){
+    if(spPlayerBound||disposed)return;
+    const p=window.Spicetify&&window.Spicetify.Player;
+    if(p&&typeof p.addEventListener==='function'){
+      try{p.addEventListener('songchange',onSongchange);spPlayer=p;spPlayerBound=true;}catch{}
+    }
+  }
+  // The timers are declared here (assigned at the bottom, once everything exists) so the
+  // safe-mode path below can clear them regardless of when a mount first runs.
+  let mountTimer=null,pollTimer=null,initialTimer=null,rootTimer=null,rootWaiting=false,mo=null,moScheduled=false,moAnchorEl=null;
+  function releaseMedia(){
+    // Shared by stop() and safe mode (review round 3, bug 2): a detached element with a
+    // live src keeps the URL — and in Chromium can keep buffering — so "fail inert" must
+    // include the media, not just the nodes. The helper's session-scoped renditions stop
+    // being fetched the moment the sources are dropped.
+    video.pause();video.removeAttribute('src');video.load();
+    canvas.pause();canvas.removeAttribute('src');canvas.load();
+    canvasBg.pause();canvasBg.removeAttribute('src');canvasBg.load();
+  }
+  function enterSafeMode(reason){
+    // Fail inert rather than render half a customization: clear every timer and listener,
+    // remove the injected nodes and their media sources, leave Spotify exactly as it was,
+    // and export the reason for diagnostics. Re-injection is intentionally disabled (the
+    // guard at the top sees this export) - a half-working backdrop must never mask what
+    // went wrong.
+    disposed=true;pollAbort?.abort();
+    clearInterval(mountTimer);clearInterval(pollTimer);clearTimeout(initialTimer);clearInterval(rootTimer);
+    if(mo){try{mo.disconnect();}catch{}}
+    document.removeEventListener('visibilitychange',visibilityChanged);
+    if(spPlayerBound&&spPlayer){try{spPlayer.removeEventListener('songchange',onSongchange);}catch{}}
+    for(const el of [video,still,tint,album,canvasBg,canvas,scrim,focal,controls,style])el.remove();
+    releaseMedia();
+    document.body.classList.remove('swb-proto-active','swb-proto-color');
+    document.body.style.removeProperty('--swb-color');
+    try{console.warn('[SWB] safe mode: '+reason);}catch{}
+    window.__spotifyWallpaperBridge={safeMode:true,reason,stop(){}};
+  }
+  function enterRootWait(){
+    // The app root is gone for good, for now (a renamed root after a client update, a
+    // login or loading screen): activation is already fail-closed on mainOk, so killing
+    // the session would add no safety while adding a failure mode. Instead the extension
+    // stays resident and inert - the mount cadence drops to one slow pass every 10 s,
+    // the helper poll stops (no hidden helper fetches for layers that cannot show), and
+    // the panel says what is being waited for. The reason is exported for diagnostics;
+    // permanent safe mode stays reserved for integrity failures (round-2 review).
+    if(rootWaiting||disposed)return;
+    rootWaiting=true;mainMissingSince=0;rootNote=' · Waiting for Spotify\'s app root';
+    // Nothing is visible while waiting: stop decoding the hidden media (round-3
+    // review). Sources are kept — recovery replays without a re-fetch.
+    video.pause();canvas.pause();canvasBg.pause();videoPlaying=false;
+    clearInterval(mountTimer);mountTimer=null;clearInterval(pollTimer);pollTimer=null;
+    rootTimer=setInterval(mount,10000);
+    renderStatus();
+    const api=window.__spotifyWallpaperBridge;
+    if(api&&!api.safeMode){api.rootWait=true;api.reason='app root missing';}
+  }
+  function exitRootWait(){
+    // A live, order-verified root is back: restore the normal cadence and the plain
+    // status. Safe mode may have replaced the export in between - never touch that one.
+    if(!rootWaiting)return;
+    rootWaiting=false;rootNote='';clearInterval(rootTimer);rootTimer=null;
+    const api=window.__spotifyWallpaperBridge;
+    if(api&&!api.safeMode){delete api.rootWait;delete api.reason;}
+    if(!disposed){mountTimer=setInterval(mount,3000);pollTimer=setInterval(poll,2000);}
+    renderStatus();
+  }
+  function moSyncAnchor(mainEl){
+    // The observer watches body's direct children; a nested #main re-roots inside its
+    // own parent, so that parent is watched too and re-attached whenever the anchor
+    // changes (round-3 review: nested repair otherwise waited for a full 3 s pass).
+    const anchor=mainEl&&mainEl.isConnected&&mainEl.parentNode&&mainEl.parentNode!==document.body
+      ?mainEl.parentNode:null;
+    if(anchor===moAnchorEl)return;
+    moAnchorEl=anchor;
+    if(!mo)return;
+    try{mo.disconnect();mo.observe(document.body,{childList:true});if(anchor)mo.observe(anchor,{childList:true});}catch{}
+  }
+  function mount(){
+    if(disposed||!document.body)return;
+    // Paint order is DOM order at z-index 0 (see the #main note in the CSS): the wallpaper
+    // layers must sit before Spotify's #main. The anchor is #main's own parent, checked
+    // live on every pass so a React re-root finds the new one: inserting before #main in
+    // that parent keeps each layer an immediate earlier sibling of it even when a client
+    // build nests #main deeper than body. A first mount that runs before the app root
+    // exists (mainEl null, or mid-swap and detached) appends to body and already ends up
+    // in that order by plain appending; the order walk below repairs the rest.
+    const mainEl=typeof document.getElementById==='function'?document.getElementById('main'):null;
+    const anchor=mainEl&&mainEl.isConnected&&mainEl.parentNode?mainEl.parentNode:null;
+    const place=anchor?el=>anchor.insertBefore(el,mainEl):el=>document.body.appendChild(el);
+    if(!video.isConnected)document.body.prepend(video);
+    if(!still.isConnected)place(still);
+    if(!tint.isConnected)place(tint);
+    if(!album.isConnected)place(album);
+    if(!canvasBg.isConnected)place(canvasBg);
+    if(!canvas.isConnected)place(canvas);
+    if(!scrim.isConnected)place(scrim);
+    if(!focal.isConnected)place(focal);
+    if(!controls.isConnected)place(controls);
+    // Safe-mode verification: if any injected layer did not actually attach, or the style
+    // sheet cannot be found by id (where the DOM can answer that), a theme or a modified
+    // client is interfering in a way this extension cannot control. Rendering half a
+    // backdrop would be worse than none, so the mount fails inert into safe mode.
+    const layers=[video,still,tint,album,canvasBg,canvas,scrim,focal,controls];
+    if(layers.some(el=>!el.isConnected)){enterSafeMode('injected element not connected');return;}
+    if(typeof document.getElementById==='function'&&!document.getElementById(id+'-style')){enterSafeMode('style element unreachable');return;}
+    // React can reorder or re-root its tree at any time — exactly how the covered-UI bug
+    // appeared — so every pass verifies the paint ORDER, not just attachment: each layer
+    // must precede a live #main in document order (compareDocumentPosition bit 2 =
+    // PRECEDING; the literal matters, no Node global exists in this scope). A wrong order
+    // is rebuilt once, in place; a rebuild that does not hold fails inert — a backdrop
+    // that paints over Spotify's own content must never survive.
+    if(mainEl&&mainEl.isConnected){
+      mainMissingSince=0;
+      const ordered=el=>!!(mainEl.compareDocumentPosition(el)&2);
+      if(!layers.every(ordered)){
+        for(const el of layers)el.remove();
+        for(const el of layers)place(el);
+        if(!layers.every(el=>el.isConnected&&ordered(el))){enterSafeMode('paint order unrepairable');return;}
+      }
+      // Activation is allowed only with a live, order-verified #main: the clearing CSS
+      // makes Spotify's own surfaces transparent, so a backdrop over the client's UI is
+      // exactly the failure this walk exists to prevent. A client whose app root has
+      // another id must fail closed, not paint over it (review round 3, bug 3).
+      mainOk=true;
+      if(rootWaiting)exitRootWait();
+    }else{
+      // No live #main: the layers stay placed but hidden (mainOk is false, so nothing
+      // activates). A root that never shows up is a client state this extension cannot
+      // verify - a renamed root after an update, a login or loading screen - and since
+      // activation is already fail-closed on mainOk, killing the session would add no
+      // safety while adding a failure mode. Instead the extension waits, alive and
+      // inert, checking slowly and saying so; permanent safe mode stays reserved for
+      // integrity failures (round-2 review).
+      mainOk=false;
+      // The layers went hidden with the root: stop decoding the media now, not only once
+      // the wait begins — with a 30 s grace a playing loop would otherwise decode for an
+      // audience that cannot exist for up to half a minute (round-3 review). Sources are
+      // kept: recovery replays them without a re-fetch.
+      video.pause();canvas.pause();canvasBg.pause();videoPlaying=false;
+      // Grace is time-based (round-3 review): observer-triggered mount passes must not
+      // shorten the ~30 s a slow client start deserves. mainMissingSince is when the
+      // current missing-root stretch began; a missing Date (test environments only)
+      // leaves both at 0, so the wait simply never triggers there.
+      const now=typeof Date!=='undefined'&&Date&&typeof Date.now==='function'?Date.now():0;
+      if(!mainMissingSince)mainMissingSince=now;
+      if(!rootWaiting&&now-mainMissingSince>=30000)enterRootWait();
+    }
+    moSyncAnchor(mainEl);
+    syncMode();
+  }
+  const visibilityChanged=()=>{
+    if(document.hidden){video.pause();canvas.pause();canvasBg.pause();}
+    // Returning to visibility must not resume hidden media while the app root is
+    // unverified or being waited for (round-3 review); updateVisuals keeps the gates.
+    else if(rootWaiting||!mainOk){updateVisuals();}
+    else{playVideo();if(mode==='album-art'&&canvas.src&&!canvasFailed)canvas.play();updateVisuals();}
+  };
+  document.addEventListener('visibilitychange',visibilityChanged);
+  async function poll(){
+    if(disposed||polling)return;
+    polling=true;
+    // Cover observation runs even when the helper is unreachable: album-art is helper-independent.
+    bindSpicetify();
+    refreshCover();
+    refreshCanvas();
+    const controller=new AbortController();pollAbort=controller;
+    const timeout=setTimeout(()=>controller.abort(),5000);
+    try{
+      const r=await fetch(ROOT+'/v1/state?key='+encodeURIComponent(KEY),{cache:'no-store',signal:controller.signal});
+      if(!r.ok){const err=new Error('HTTP '+r.status);err.httpStatus=r.status;throw err;}
+      const s=await r.json();
+      bridgeStatus=s.status||'Unknown';
+      // Only a short alphabetic type label (e.g. Scene, Scene preview) is ever shown; never free text from the helper.
+      const typeLabel=typeof s.type==='string' ? s.type.replace(/[^A-Za-z ]/g,'').slice(0,14).trim() : '';
+      statusSuffix=(typeLabel && (s.status==='Unsupported wallpaper' || typeLabel==='Scene preview')) ? ' ('+typeLabel+')' : '';
+      connected=s.status!=='Detection unavailable' && s.status!=='Unsupported wallpaper';
+      if(s.color)document.body.style.setProperty('--swb-color',s.color);
+      if(s.revision!==rev){
+        rev=s.revision;
+        mediaUrl=s.mediaUrl ? s.mediaUrl+(s.mediaUrl.includes('?')?'&':'?')+'rev='+encodeURIComponent(s.revision) : null;
+        hasVideo=!!mediaUrl;
+        videoPlaying=false;playbackFailed=false;
+        playback=hasVideo?'Loading':'Waiting for video';
+        // Phase anchor for the copy (v0.2.8): the helper stamps the moment it observed the
+        // wallpaper transition (within one detection poll of when Wallpaper Engine started
+        // the item). Only observed transitions carry it - absent, null or non-numeric values
+        // (old helpers, the session's first wallpaper) keep the copy playing from zero.
+        wallpaperStartAt=s.wallpaperChangedAt&&typeof s.wallpaperChangedAt==='number'
+          &&isFinite(s.wallpaperChangedAt)&&s.wallpaperChangedAt>0?s.wallpaperChangedAt:null;
+        // The desktop reduces the phase modulo the source duration; a proxied copy is
+        // retimed, so publish that duration instead of trusting the copy's (review
+        // finding 3). An old helper sends nothing: null keeps the copy-duration fallback.
+        sourceDurationSec=typeof s.sourceDurationSec==='number'&&isFinite(s.sourceDurationSec)
+          &&s.sourceDurationSec>0?s.sourceDurationSec:null;
+        // Scene previews (v0.2.8): the helper can only offer the scene's short preview
+        // excerpt (measured 3-4 s, square) - the real scene animation exists only on the
+        // desktop. The owner explicitly chose to keep looping it after trying the one-shot
+        // freeze built for the cycling complaint: motion over calm. The phase seek is
+        // still skipped: the desktop is playing different content there, so there is no
+        // phase to match. phaseSyncable is explicit in the helper snapshot (a display
+        // string is not a contract); the type fallback keeps an old helper safe.
+        phaseSyncable=typeof s.phaseSyncable==='boolean'?s.phaseSyncable:s.type!=='Scene preview';
+        if(!hasVideo&&video.src){video.pause();video.removeAttribute('src');video.load();}
+        loadPoster(s.stillUrl||null,rev);
+        syncMode();
+      } else {
+        // A previously failed poll must recover without waiting for a revision change.
+        syncMode();
+      }
+      renderStatus();
+    }catch(e){if(!disposed){connected=false;videoPlaying=false;video.pause();statusSuffix='';bridgeStatus=e?.name==='AbortError'?'Helper timeout':(e?.httpStatus===403?'Helper rejected the key (reinstall the extension)':'Helper unavailable (local policy/connection)');updateVisuals();}}
+    finally{clearTimeout(timeout);if(pollAbort===controller)pollAbort=null;polling=false;}
+  }
+  mountTimer=setInterval(mount,3000);pollTimer=setInterval(poll,2000);
+  initialTimer=setTimeout(()=>{mount();poll();},500);
+  // A debounced MutationObserver on body's direct children closes the up-to-3 s blind
+  // window between a React re-root/reorder (or the root's return during a wait) and the
+  // next mount pass (round-2 review): the order check and the mainOk update run right
+  // after the DOM settles instead of up to one mount interval later. Body-level
+  // childList only - it catches re-roots and reorders without firing on every React
+  // update deeper in the tree - and mount never mutates when the order already holds,
+  // so the observer cannot loop. A nested #main's own parent is watched too and
+  // re-attached whenever the anchor changes (moSyncAnchor, round-3 review). Optional on
+  // purpose: a client without it just falls back to the 3 s pass.
+  try{
+    if(typeof MutationObserver==='function'){
+      mo=new MutationObserver(()=>{
+        if(disposed||moScheduled)return;
+        moScheduled=true;
+        setTimeout(()=>{moScheduled=false;mount();},150);
+      });
+      mo.observe(document.body,{childList:true});
+    }
+  }catch{}
+  // A safe-mode mount may already have replaced this export (fail inert, reason attached):
+  // the real stop must never clobber it, whatever order the first mount runs in.
+  if(!disposed)window.__spotifyWallpaperBridge={stop(){
+    disposed=true;pollAbort?.abort();clearInterval(mountTimer);clearInterval(pollTimer);clearTimeout(initialTimer);clearInterval(rootTimer);
+    if(mo){try{mo.disconnect();}catch{}}
+    document.removeEventListener('visibilitychange',visibilityChanged);
+    if(spPlayerBound&&spPlayer){try{spPlayer.removeEventListener('songchange',onSongchange);}catch{}}
+    if(posterLoader){posterLoader.onload=null;posterLoader.onerror=null;posterLoader.removeAttribute('src');posterLoader=null;}
+    if(coverLoader){coverLoader.onload=null;coverLoader.onerror=null;coverLoader.removeAttribute('src');coverLoader=null;}
+    releaseMedia();
+    for(const el of [video,still,tint,album,canvasBg,canvas,scrim,focal,controls,style])el.remove();
+    document.body.classList.remove('swb-proto-active','swb-proto-color');
+    document.body.style.removeProperty('--swb-color');delete window.__spotifyWallpaperBridge;
+  }};
+})();

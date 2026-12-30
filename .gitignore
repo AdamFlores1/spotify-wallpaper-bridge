@@ -1,0 +1,24 @@
+# Build output
+bin/
+obj/
+prebuilt/
+dist/
+
+# Dev-only test dependencies and tool caches (package-lock.json IS tracked:
+# it pins the Playwright version CI uses)
+node_modules/
+.playwright/
+
+# Generated locally by tools/Export-Diagnostics.ps1 (regenerate anytime)
+bridge-diagnostics.txt
+
+# Visual Studio / Rider local state
+.vs/
+*.user
+
+# Secrets, logs and local test output
+*.key
+*.log
+smoke-results.txt
+VALIDATION-RESULTS-*.txt
+evidence-archive-v0.2/

@@ -1,0 +1,2 @@
+# Keep bytes exactly as committed: MANIFEST.sha256 hashes would break if Git rewrote line endings.
+* -text

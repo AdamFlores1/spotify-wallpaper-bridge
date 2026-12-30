@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!-- Paint-order harness for the real-Chromium regression test (tests/test-paint-order.cjs).
+     Stand-ins: #main is Spotify's app root — a positioned stacking context, like the real
+     client's — and #main-card is Spotify content (a card the extension never clears: the
+     template's clearing selectors only match .Root subtrees, and #main's own background is
+     cleared while a mode is active, so the card is what represents opaque Spotify UI).
+     #main .Root stands in for a cleared Spotify surface: the template's structural rule
+     clears .Root subtrees while active, so its own background must vanish and the
+     wallpaper must show through — a probe the review round asked for (the body probe
+     alone tests empty page, not a cleared surface).
+     The wallpaper layers mount before #main in DOM order, so the card must always paint
+     ABOVE the still; a mount that lands after #main paints the still over the card, which
+     the pixel probe catches. ?nested=1 nests #main inside a wrapper to exercise the
+     mount's parentNode anchoring against a non-body parent. ?nomain=1 removes #main
+     entirely to prove activation stays fail-closed on the verified root: the extension waits
+      alive and inert, then recovers when a root returns (round-2 review). -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>SWB paint-order harness</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%}
+  body{background:#123456}
+  #main{position:absolute;left:0;top:0;width:400px;height:400px;z-index:0;background:#202020}
+  #main-card{position:absolute;left:100px;top:100px;width:200px;height:120px;background:#ff00ff}
+</style>
+</head>
+<body>
+  <div id="main"><div id="main-card"></div><div class="Root" style="position:absolute;left:20px;top:250px;width:360px;height:130px;background:#3a3a3a"></div></div>
+  <script>
+    // Capture the template's 3 s mount timer so the reorder-repair and the missing-root
+    // grace can be driven deterministically instead of waiting for wall-clock ticks.
+    window.__mountTimer=null;
+    const realSetInterval=window.setInterval.bind(window);
+    window.setInterval=function(fn,ms){const h=realSetInterval(fn,ms);if(ms===3000)window.__mountTimer={fn:fn,h:h};return h;};
+    // Minimal Spicetify stand-in: no player item, no GraphQL — Still mode needs neither.
+    window.Spicetify={Player:{data:{item:null},addEventListener:function(){},removeEventListener:function(){}}};
+    // The root-wait grace is time-based (round-3 review): a scenario drives it by jumping
+    // the clock past the 30 s window instead of waiting for it. Installed before the
+    // template is injected; scenarios that never touch the offset run on the real clock.
+    window.__clockOffset=0;
+    const __realNow=Date.now.bind(Date);
+    Date.now=()=>__realNow()+window.__clockOffset;
+    const params=new URLSearchParams(location.search);
+    if(params.get('nested')==='1'){
+      const wrap=document.createElement('div');wrap.id='swb-test-wrapper';
+      document.body.appendChild(wrap);
+      wrap.appendChild(document.getElementById('main'));
+    }
+    if(params.get('nomain')==='1'){
+      // A client whose app root has vanished (renamed after an update): the extension must
+      // never activate, and must fail inert after the grace window.
+      document.getElementById('main').remove();
+    }
+  </script>
+</body>
+</html>
