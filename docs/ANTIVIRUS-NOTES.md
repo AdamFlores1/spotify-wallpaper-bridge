@@ -63,9 +63,8 @@ An intermediate revision added `tools/Prepare-PowerShell.cmd` to remove download
 markers from project scripts. That extra mechanism has now been removed because the
 project runs without it. Current CMD wrappers invoke their PowerShell scripts directly:
 the project does not call `Unblock-File`, change execution-policy settings, or use
-`-ExecutionPolicy Bypass`. For a downloaded source ZIP, use Windows Explorer's **Unblock**
-option on the ZIP before extracting when Windows presents it; alternatively, use
-`git clone`.
+`-ExecutionPolicy Bypass`. Use a normal source checkout or the versioned release package;
+any restrictions enforced by Windows remain the machine owner's responsibility.
 
 These changes remove several behaviors that can resemble stealthy persistence or process
 interference. The owner has chosen not to contact Bitdefender about the 2026-12-29

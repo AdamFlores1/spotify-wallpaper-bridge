@@ -52,7 +52,7 @@ spicetify backup apply
 
 ## Install
 
-1. Download latest GitHub Release or the source ZIP; unblock the downloaded ZIP in Windows Properties before extracting when Windows shows that option.
+1. Download the latest GitHub Release ZIP (recommended) or the source ZIP, then extract it into its own folder. Do not run anything as Administrator.
 2. Start Wallpaper Engine.
 3. Double-click **`START-HERE.cmd`**. A release package starts the bundled self-contained helper. A source-only ZIP builds the helper on first run and requires the .NET 10 SDK. Leave the window open.
 4. Optional: double-click **`OPEN-PREVIEW.cmd`** to check in your browser that your wallpaper is detected and plays.
