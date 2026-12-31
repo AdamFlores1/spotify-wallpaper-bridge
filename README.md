@@ -135,7 +135,11 @@ After changing tracked files, run `tools/New-Manifest.ps1`, then `tools/Make-Pac
 Before creating local commits, set Git to use your GitHub-provided noreply address:
 
 ```powershell
-git config user.email "245752839+AdamFlores1@users.noreply.github.com"
+Before creating local commits, configure Git to use the GitHub-provided `noreply` address shown in your GitHub **Settings → Emails**. Copy the exact address shown for your account; do not use a personal email address.
+
+```powershell
+git config user.email "<your-GitHub-noreply-address>"
+```
 ```
 
 This protects future commits in this clone. Existing public commit metadata requires a separate history rewrite to change.
